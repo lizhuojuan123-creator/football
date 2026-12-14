@@ -20,55 +20,19 @@ jobs:
       name: github-pages
       url: ${{ steps.publish.outputs.page_url }}
     steps:
-      - name: Build
-        shell: python
-        run: |
-          import json,datetime as dt,html,math,pathlib
-          def render(data):
-           def bj(v):
-            t=dt.datetime.fromisoformat(v.replace('Z','+00:00'))
-            assert t.tzinfo
-            return t.astimezone(dt.timezone(dt.timedelta(hours=8))).strftime('%Y-%m-%d %H:%M')
-           def stat(k):
-            r=data[k]
-            return f"{int(r['hit'])}/{int(r['n'])}" if r['n'] else '暂无样本'
-           leagues=dict(E0='英超',SP1='西甲',I1='意甲',D1='德甲',F1='法甲')
-           updates=data['updates']
-           if set(u['league'] for u in updates)!=set(leagues): raise ValueError('联赛数据不全')
-           stamp=min(bj(u['updated']) for u in updates)
-           bad='、'.join(leagues[u['league']] for u in updates if u['errors'])
-           out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛前 · 五大联赛</title>
-          <style>body{background:#eff4f1;color:#123a35;font:16px/1.65 system-ui;max-width:610px;margin:32px auto;padding:0 16px}article{background:white;padding:18px;border-radius:16px;margin:14px 0}small{color:#48645e}h2{font-size:21px;margin:6px 0}b{color:#007661}div{display:flex;justify-content:space-between;margin:12px 0}strong{color:#a44b10}h1{margin:0}</style>
-          <small>MATCHDAY LAB　/　北京时间</small><h1>五大联赛 · 赛前</h1>"""
-           out+=f'<small>五组检查时间最早为 {stamp} · 请核对是否过期</small>'
-           if bad: out+=f'<p><strong>{bad} 更新异常，部分数据可能滞后</strong></p>'
-           for g in data['games']:
-            if not g.get('p'):
-             out+='<p>'+html.escape(str(g.get('home'))+' vs '+str(g.get('away'))) +' · 暂无数据</p>'
-             continue
-            p=g['p']
-            if len(p)!=3 or not all(0<=n<=1 for n in p) or abs(sum(p)-1)>.001: raise ValueError('概率异常')
-            s=(g.get('trial') or {}).get('sides') or []
-            names=[html.escape(str((s[i].get('team') if len(s)==2 else None) or g[k])) for i,k in enumerate(['home','away'])]
-            out+=f"<article><small>{leagues[g['league']]}　{bj(g['kickoff'])}　{'精选' if g['chosen'] else '未入选'}</small><h2>{names[0]} · {names[1]}</h2><div>"
-            for label,n in zip(['主胜','平局','客胜'],p):
-             tag='b' if n==max(p) else 'span'
-             out+=f'<{tag}>{label} {n:.1%}</{tag}>'
-            out+='</div>'
-            if g.get('scores'):
-             out+='<small>比分预测 · 主队在前</small><div>'+''.join(f"<span>{int(x['home'])}:{int(x['away'])} {float(x['p']):.1%}</span>" for x in g['scores'][:3])+'</div>'
-            else: out+='<p>暂无赛前比分记录</p>'
-            out+=f"<small>预测时间 {bj(g['at'])}</small></article>"
-           if not data['games']: out+='<p>暂无可展示赛事</p>'
-           return out+f"<p>命中 / 已结算<br>近七日精选 {stat('weekly')}　累计精选 {stat('selected')}　全部 {stat('all')}</p><small>数据：赛前 · 胜平负研究室公开汇总。概率经四舍五入，不代表实际命中率。刷新页面查看已同步版本。</small></html>"
-
-          import urllib.request
-          with urllib.request.urlopen('https://matchform-personal-lzj.syrupy-hero-5914.chatgpt.site/api/daily',timeout=45) as resp:
-           data=json.load(resp)
-          page=render(data)
-          pathlib.Path('public').mkdir(exist_ok=True)
-          pathlib.Path('public/index.html').write_text(page,encoding='utf8')
-
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: ledger.json
+          key: football-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: football-v1-
+      - name: Independent forecasts
+        run: python3 forecast.py
+      - name: Export public match archive
+        run: cp ledger.json public/ledger.json
       - uses: actions/upload-pages-artifact@v3
         with:
           path: public
