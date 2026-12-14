@@ -274,6 +274,16 @@ book=saved.get('games',{})
 for r in history:
     old=book.get(r['id'])
     if old and old['date']==r['date'] and old['teams']==r['teams'] and parse(old['at'])<parse(r['date']):old['goals']=r['goals']
+def snapshot(g):
+    return {k:g[k] for k in ('at','p','pick','top','chosen','date','teams')}
+def remember(g):
+    old=book.get(g['id'])
+    if old and old.get('goals') is not None:return
+    if old and old['teams']==g['teams'] and parse(old['at'])<parse(old['date']):
+        g['versions']=list(old.get('versions',[]))
+        if old['at']!=g['at'] and any(old[k]!=g[k] for k in ('date','pick','p','top','chosen')):
+            g['versions'].append(snapshot(old))
+    book[g['id']]=g
 games=[];refresh=[]
 for r in rows:
     delta=(parse(r['date'])-now).total_seconds()/60
@@ -293,7 +303,7 @@ with cf.ThreadPoolExecutor(4) as pool:
     list(pool.map(compute,refresh))
 for g in refresh:
     if parse(g['date'])<=dt.datetime.now(BJ):continue
-    if 'p' in g:book[g['id']]=g
+    if 'p' in g:remember(g)
     games.append(g)
 games.sort(key=lambda r:r['date'])
 print('B updates',len(refresh),'changed',sum(bool(g.get('changed')) for g in games),'injuries',sum(bool(g.get('injury')) for g in games),'news',sum(bool(g.get('press')) for g in games))
@@ -431,7 +441,7 @@ out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewp
 <style>
 *{box-sizing:border-box}body{margin:auto;max-width:990px;background:#f2f5f4;color:#112d30;font:15px/1.6 system-ui;padding:18px}header{background:#103539;color:#fff;padding:22px;border-radius:18px}h1,h2{margin:6px 0}h2{font-size:18px}i,small{opacity:.75}header small{color:#a9ffe1}button,select{border:1px solid #d4dede;border-radius:10px;background:white;color:#174743;padding:10px;font:inherit;cursor:pointer}button{float:right}nav{display:flex;gap:6px;flex-wrap:wrap;margin:15px 0}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:13px;align-items:start}article{background:white;padding:17px;border-radius:16px;overflow-wrap:anywhere;border:1px solid #dce5e3}div{display:flex;justify-content:space-between;gap:4px;margin:9px 0}span{background:#f2f5f4;padding:8px 1px;text-align:center;flex:1;border-radius:8px;font-size:clamp(12px,3.6vw,15px)}.c1{color:white;background:#00775d}summary,a,em{color:#00775d;cursor:pointer}details{border-top:1px solid #eee;margin:12px 0;padding-top:9px}em{float:right}footer{margin:22px 0}
 header{padding:16px 20px}h1{font-size:23px}i{font:12px system-ui;color:#647977}details{margin:0;padding:9px 0}article{padding:15px 17px 6px}summary{font-size:14px;font-weight:600}em{font-style:normal;font-size:12px;background:#e0f6ec;padding:1px 8px;border-radius:6px}em:empty{display:none}.story,.search{display:block;text-decoration:none;padding:10px 0}.story{border-bottom:1px solid #edf2ef;color:#173d3b}.story small{display:block;color:#526e68}.search{font-size:13px}#count{font-size:13px;color:#56706d;margin:6px 0 10px}nav{margin:6px 0}select{flex:1;min-width:0;font-size:14px;padding:9px 4px}body>details{border:0}footer{font-size:13px}@media(max-width:500px){body{padding:10px}header{padding:13px}h2{font-size:17px}}
-</style><header><button onclick="location.reload()">刷新</button><h1>七日足球预测</h1><small>北京时间 · """
+@media(max-width:390px){header h1{font-size:18px}header button{padding:7px}header a{font-size:14px}}</style><header><button onclick="location.reload()">刷新</button><a style="float:right;color:white;padding:10px 12px" href="history.html">历史预测</a><h1>七日足球预测</h1><small>北京时间 · """
 out+=fmt(now)[5:]+' 更新</small></header>'
 bad=[leagues[c] for c,v in data.items() if v is None or c in missing]
 if bad:out+='<p>部分赛程读取失败：'+'、'.join(bad)+'</p>'
@@ -469,3 +479,65 @@ document.onchange=filter;filter()
 </script></html>"""
 P('public').mkdir(exist_ok=True)
 P('public/index.html').write_text(out)
+
+def render_archive():
+    labels=('主胜','平局','客胜')
+    entries=sorted((g for g in book.values() if g.get('p') and parse(g['at'])<parse(g['date'])),key=lambda g:parse(g['at']),reverse=True)
+    def line(v):
+        p=v['p']
+        return f"{fmt(parse(v['at']))} · {labels[v['pick']]}"+(' · 精选' if v['chosen'] else '')+'<br>'+ '　'.join(f'{k} {n:.1%}' for k,n in zip(labels,p))+'<br>比分　'+'　'.join(f'{a}:{b} {n:.1%}' for n,a,b in v['top'])
+    def row(g):
+        when=fmt(parse(g['date']))
+        settled=g.get('goals') is not None
+        state='命中' if settled and g['pick']==verdict(g) else '未中' if settled else '未开赛' if parse(g['date'])>now else '待结算'
+        teams=' '.join([g['home'],g['away'],names.get(g['home'],''),names.get(g['away'],'')])
+        prior=[v for v in g.get('versions',[]) if parse(v['at'])<parse(v['date'])]
+        s=f"""<article data-day="{when[:10]}" data-team="{html.escape(teams,quote=True)}" data-l="{leagues[g['code']]}" data-status="{state}" data-pick="{int(g['chosen'])}">
+        <small>{leagues[g['code']]} · {when} 开赛</small><em>{'精选 · ' if g['chosen'] else ''}{state}</em>
+        <h2>{esc(g['home'])} <i>vs</i> {esc(g['away'])}</h2>
+        <strong>预测 {labels[g['pick']]} {max(g['p']):.1%}</strong>"""
+        if settled:
+            scores=[list(x[1:]) for x in g['top']]
+            exact='首选比分命中' if g['goals']==scores[0] else '前三比分命中' if g['goals'] in scores else '比分未中'
+            s+=f"　完场 {g['goals'][0]}:{g['goals'][1]} · {exact}"
+        s+='<div>'+''.join(f'<b>{a}:{b} <small>{n:.1%}</small></b>' for n,a,b in g['top'])+'</div>'
+        s+='<small>预测于 '+fmt(parse(g['at']))+'</small><details><summary>预测详情'+(f' · {len(prior)} 次变化' if prior else '')+'</summary><p>'+line(g)+'</p>'
+        for v in reversed(prior):
+            s+='<p>'+line(v)+('<br>原定开球 '+fmt(parse(v['date'])) if v['date']!=g['date'] else '')+'</p>'
+        return s+'</details></article>'
+    page=out.split('</style>')[0].replace('赛前 · 七日足球预测','历史预测')+"""
+    input{min-width:0;flex:2;font:inherit;padding:9px;border:1px solid #d4dede;border-radius:10px}
+    article p{font-size:13px;line-height:2}article[data-status="未中"] em{background:#fff0e9;color:#954523}
+    header a{float:right;color:white;padding:6px}strong{color:#00775d}#more{float:none;margin:16px auto}
+    </style><header><a href="./">返回赛程</a><h1>历史预测</h1><small>北京时间 · 每场以开赛前最后一次预测结算</small></header>
+    <nav><input type="search" placeholder="搜索球队" aria-label="搜索球队" id="q"><select id="status" aria-label="结算状态">
+    <option>全部状态</option><option>已结算</option><option>命中</option><option>未中</option><option>未开赛</option><option>待结算</option></select></nav>
+    <nav>"""
+    for key,items in [('lg',['全部联赛',*leagues.values()]),('dt',['开赛日期',*sorted({fmt(parse(g['date']))[:10] for g in entries},reverse=True)]),('pick',['全部场次','只看精选'])]:
+        page+=f'<select id="{key}" aria-label="{items[0]}">'+''.join('<option>'+i+'</option>' for i in items)+'</select>'
+    page+='</nav><p id="count" aria-live="polite"></p><main>'+''.join(map(row,entries))+'</main>'
+    page+="""
+    <button id="more" hidden>查看更多</button>
+    <script>
+    const [q,st,lg,dt,pick,count,more]=['q','status','lg','dt','pick','count','more'].map(k=>document.getElementById(k));
+    const rows=Array.from(document.querySelectorAll('article'));
+    let limit=20;
+    function update(){
+      let n=0,total=0,hits=0;
+      const query=q.value.trim().toLowerCase();
+      for(const el of rows){
+        const d=el.dataset,settled=['命中','未中'].includes(d.status);
+        const match=d.team.toLowerCase().includes(query)&&(!lg.selectedIndex||d.l===lg.value)&&
+          (!dt.selectedIndex||d.day===dt.value)&&(!pick.selectedIndex||d.pick==='1')&&
+          (!st.selectedIndex||(st.value==='已结算'?settled:d.status===st.value));
+        if(match){n++;if(settled){total++;if(d.status==='命中')hits++}}
+        el.hidden=!match||n>limit;
+      }
+      count.textContent=n?'共 '+n+' 场 · 已结算 '+total+' 场'+(total?' · 胜平负命中 '+hits+'/'+total+'（'+(100*hits/total).toFixed(1)+'%）':''):(rows.length?'没有符合条件的记录':'暂无赛前预测存档');
+      more.hidden=n<=limit;
+    }
+    document.oninput=document.onchange=()=>{limit=20;update()};
+    more.onclick=()=>{limit+=20;update()};update();
+    </script></html>"""
+    P('public/history.html').write_text(page,encoding='utf8')
+render_archive()
