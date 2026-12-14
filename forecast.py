@@ -22,7 +22,9 @@ def schedule(code):
         today=get(code+'/scoreboard?dates='+days(0))
         calendar=today['leagues'][0].get('calendar',[])
         dates={v[:10].replace('-','') for v in calendar if isinstance(v,str)}
-        if not dates:dates={days(i) for i in range(-125,9) if (now+dt.timedelta(days=i)).weekday() in [4,5,6]}
+        if code.startswith('uefa.'):
+            dates.update(days(i) for i in range(-125,0) if (now+dt.timedelta(days=i)).weekday() in [1,2,3])
+        elif not dates:dates={days(i) for i in range(-125,9)}
         dates.update(days(i) for i in range(-2,9))
         for day in sorted(dates,reverse=True):
             if not days(-125)<=day<=days(8):continue
@@ -30,8 +32,9 @@ def schedule(code):
             if key in cache:
                 rows.extend(cache[key]);continue
             try:
-                start=len(rows)
+                
                 feed=today if day==days(0) else get(code+'/scoreboard?dates='+day)
+                if not feed['events'] and day<days(-2):cache[key]=[]
                 for e in feed['events']:events[e['id']]=e
             except Exception as ex:missing.append(code);print(code,day,str(ex))
         for e in events.values():
@@ -87,7 +90,7 @@ def info(g):
         for x in o.get('rosters',[]):
             names=[name(r) for r in x.get('roster',[]) if r.get('starter') and name(r)]
             if len(names)==11:xi.append(x['team']['displayName']+'：'+', '.join(names))
-        g.update(news=news[:3],inj=inj,xi=xi)
+        g.update(infoChecked=True,news=news[:3],inj=inj,xi=xi)
     except Exception as e:print('summary',g['id'],str(e))
 with cf.ThreadPoolExecutor(4) as pool:
     data=dict(zip(leagues,pool.map(schedule,leagues)))
@@ -104,10 +107,11 @@ for r in rows:
     if not r['pre'] or not 0<delta<=10080:continue
     old=book.get(r['id'])
     phase=next((str(m) for m in [15,60,180] if delta<=m),now.strftime('%Y%m%d')+('pm' if now.hour>=15 else 'am' if now.hour>=9 else 'early'))
-    if old and old['date']==r['date'] and old['phase']==phase and old['teams']==r['teams']:
+    if old and old['date']==r['date'] and old['phase']==phase and (delta>2160 or old.get('infoChecked')) and old['teams']==r['teams']:
         games.append(old);continue
     r.update(model(history,r),phase=phase,at=dt.datetime.now(BJ).isoformat())
-    if 'p' in r:book[r['id']]=r
+    if 'p' in r and parse(r['at'])<parse(r['date']):book[r['id']]=r
+    elif parse(r['at'])>=parse(r['date']):continue
     elif old and old['date']==r['date'] and old['teams']==r['teams']:r=old
     games.append(r)
     if delta<=2160:refresh.append(r)
@@ -115,7 +119,8 @@ with cf.ThreadPoolExecutor(4) as pool:list(pool.map(info,refresh))
 done=sorted([r for r in book.values() if r['goals']],key=lambda r:r['date'],reverse=True)
 print('Matches',len(games),'predictions',sum('p' in r for r in games),'settled',len(done))
 ledger.write_text(json.dumps(dict(games=book,history={k:v for k,v in cache.items() if k[-8:]>= (now-dt.timedelta(days=126)).strftime('%Y%m%d')}),ensure_ascii=False))
-esc=lambda s:html.escape(str(s))
+names=dict(item.split('=') for item in 'Atalanta=亚特兰大;Genoa=热那亚;Juventus=尤文图斯;Monza=蒙扎;Hull City=赫尔城;Tottenham Hotspur=热刺;Espanyol=西班牙人;Celta Vigo=塞尔塔;Frosinone=弗罗西诺内;Lazio=拉齐奥;Bayern Munich=拜仁慕尼黑;Werder Bremen=云达不来梅;Lecce=莱切;Internazionale=国际米兰;West Bromwich Albion=西布朗;Sheffield United=谢菲尔德联;Brentford=布伦特福德;Newcastle United=纽卡斯尔联;Birmingham City=伯明翰;West Ham United=西汉姆联;Bristol City=布里斯托尔城;Cardiff City=卡迪夫城;Millwall=米尔沃尔;Charlton Athletic=查尔顿;Swansea City=斯旺西;Preston North End=普雷斯顿;Watford=沃特福德;Bolton Wanderers=博尔顿;Sevilla=塞维利亚;Racing Santander=桑坦德竞技;Sassuolo=萨索洛;Parma=帕尔马;Bayer Leverkusen=勒沃库森;Eintracht Frankfurt=法兰克福;FC Augsburg=奥格斯堡;SC Paderborn 07=帕德博恩;Mainz=美因茨;FC Cologne=科隆;SV Elversberg=埃尔弗斯贝格;Hamburg SV=汉堡;AFC Bournemouth=伯恩茅斯;Coventry City=考文垂;Leeds United=利兹联;Fulham=富勒姆;Manchester City=曼城;Burnley=伯恩利;Stoke City=斯托克城;Derby County=德比郡;Lincoln City=林肯城;Middlesbrough=米德尔斯堡;Portsmouth=朴茨茅斯;Norwich City=诺维奇;Wolverhampton Wanderers=狼队;Southampton=南安普顿;Blackburn Rovers=布莱克本;Wrexham=雷克瑟姆;Queens Park Rangers=女王公园巡游者;Valencia=瓦伦西亚;AC Milan=AC米兰;Como=科莫;Liverpool=利物浦;Osasuna=奥萨苏纳;Villarreal=比利亚雷亚尔;RB Leipzig=莱比锡;Borussia Dortmund=多特蒙德;AS Roma=罗马;Barcelona=巴塞罗那;Real Sociedad=皇家社会;Fiorentina=佛罗伦萨;Bologna=博洛尼亚;Rayo Vallecano=巴列卡诺;Málaga=马拉加;Brighton & Hove Albion=布莱顿;Ipswich Town=伊普斯维奇;Nottingham Forest=诺丁汉森林;Everton=埃弗顿;Sunderland=桑德兰;Crystal Palace=水晶宫;Torino=都灵;Cagliari=卡利亚里;Venezia=威尼斯;SC Freiburg=弗赖堡;VfB Stuttgart=斯图加特;Atlético Madrid=马德里竞技;Arsenal=阿森纳;Manchester United=曼联;1. FC Union Berlin=柏林联合;TSG Hoffenheim=霍芬海姆;Udinese=乌迪内斯;Alavés=阿拉维斯;Elche=埃尔切;Getafe=赫塔费;Levante=莱万特;Schalke 04=沙尔克04;Borussia Mönchengladbach=门兴;Napoli=那不勒斯;Deportivo=拉科鲁尼亚;Real Madrid=皇家马德里;Chelsea=切尔西;Paris Saint-Germain=巴黎圣日耳曼;Marseille=马赛;Lyon=里昂;AS Monaco=摩纳哥;Lille=里尔;Nice=尼斯;Rennes=雷恩;Lens=朗斯;Strasbourg=斯特拉斯堡'.split(';'))
+esc=lambda s:html.escape(names.get(str(s),str(s)))
 def verdict(g):
     a,b=g['goals']
     return 0 if a>b else 1 if a==b else 2
@@ -142,7 +147,7 @@ def card(g):
         s+='<p>'+label+'：'+('<br>'.join(map(esc,g.get(k,[]))) or '暂无可核实记录')+'</p>'
     import urllib.parse as u
     for team in (g['home'],g['away']):
-        s+=f'<a href="https://www.baidu.com/s?wd={u.quote(team+" 足球 伤停 最新消息")}">{esc(team)} 新闻搜索 ↗</a> '
+        s+=f'<a href="https://www.baidu.com/s?wd={u.quote(names.get(team,team)+" 足球 伤停 最新消息")}">{esc(team)} 新闻搜索 ↗</a> '
     return s+'</details><small>赛前计算 '+fmt(parse(g['at']))+'</small></article>'
 out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛前 · 七日足球预测</title>
 <style>
@@ -150,8 +155,11 @@ out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewp
 </style><header><button onclick="location.reload()">刷新</button><small>MATCHDAY　 /　北京时间</small><h1>七日足球预测</h1>"""
 out+=fmt(now)+f' 同步 · {len(games)} 场赛程 · {len(done)} 场已结算</header>'
 bad=[leagues[c] for c,v in data.items() if v is None or c in missing]
-if bad:out+='<p>本轮读取失败：'+'、'.join(bad)+'</p>'
-out+='<p>全部命中 '+stats(done)+'　近七日精选 '+stats([g for g in done if g['chosen'] and now-parse(g['date'])<=dt.timedelta(days=7)])+'</p>'
+if bad:out+='<p>部分赛程读取失败：'+'、'.join(bad)+'</p>'
+out+='<p>胜平负命中 '+stats(done)+'　近七日精选 '+stats([g for g in done if g['chosen'] and now-parse(g['date'])<=dt.timedelta(days=7)])+'</p>'
+if done:
+    exact=[next((i for i,x in enumerate(g['top']) if list(x[1:])==g['goals']),3) for g in done]
+    out+=f'<p>首选比分命中 {exact.count(0)}/{len(done)}　前三比分命中 {sum(v<3 for v in exact)}/{len(done)}</p>'
 out+='<nav><select id="mode" aria-label="视图"><option>全部赛程</option><option>赛前精选</option><option>赛后复盘</option></select>'
 for k,options in [('league',['全部联赛',*leagues.values()]),('day',['全部日期',*sorted(set(fmt(parse(g['date']))[:10] for g in games))])]:
     out+=f'<select id="{k}" aria-label="{options[0]}">'+''.join('<option>'+v+'</option>' for v in options)+'</select>'
