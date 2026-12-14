@@ -12,7 +12,10 @@ def schedule(code):
     try:
         days=lambda n:(now+dt.timedelta(days=n)).strftime('%Y%m%d')
         rows=[]
-        for e in get(code+'/scoreboard?limit=600&dates='+days(-125)+'-'+days(8))['events']:
+        events={}
+        for start in range(-125,9,14):
+            for e in get(code+'/scoreboard?limit=100&dates='+days(start)+'-'+days(min(8,start+13)))['events']:events[e['id']]=e
+        for e in events.values():
             c=e['competitions'][0]
             h,a=sorted(c['competitors'],key=lambda r:r['homeAway']!='home')
             st=e['status']['type']
@@ -20,7 +23,7 @@ def schedule(code):
             rows.append(dict(id=e['id'],date=e['date'],code=code,home=h['team']['displayName'],away=a['team']['displayName'],teams=[h['id'],a['id']],goals=[int(h['score']),int(a['score'])] if st['completed'] else None,pre=st['state']=='pre'))
         print(code,len(rows),sum(x['pre'] for x in rows))
         return rows
-    except Exception as ex:print(code,str(ex));return None
+    except Exception as ex:print(code,str(ex),ex.read(250) if hasattr(ex,'read') else '');return None
 def model(history,game):
     pool=[r for r in history if r['code']==game['code']]
     if len(pool)<15:return {}
