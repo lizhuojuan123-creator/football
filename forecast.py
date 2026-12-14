@@ -90,11 +90,11 @@ def model(history,game):
 
 import re,unicodedata
 from urllib.parse import urlencode
-def dist(mu,market=None):
+def dist(mu,market=None,weight=.10):
     q=[[math.exp(-m)*m**j/math.factorial(j) for j in range(24)] for m in mu]
     grid=[(x*y,a,b,0 if a>b else 1 if a==b else 2) for a,x in enumerate(q[0]) for b,y in enumerate(q[1])]
     mass=[sum(p for p,a,b,k in grid if k==i) for i in range(3)]
-    weights=[.9+.1*market[i]/v if market else 1 for i,v in enumerate(mass)]
+    weights=[1-weight+weight*market[i]/v if market else 1 for i,v in enumerate(mass)]
     z=sum(a*b for a,b in zip(mass,weights))
     probs=[a*b/z for a,b in zip(mass,weights)]
     top=sorted([(p*weights[k]/z,a,b) for p,a,b,k in grid],reverse=True)[:3]
@@ -170,7 +170,7 @@ def bulletins(g):
             published=email.utils.parsedate_to_datetime(item.findtext('pubDate')).isoformat()
             title=item.findtext('title').rsplit(' - ',1)[0]
             source=item.findtext('source') or '聚合报道'
-            news.append(dict(headline=title,published=published,source=source))
+            news.append(dict(headline=title,published=published,source=source,url=item.findtext("link")))
         except (TypeError,ValueError,AttributeError):continue
     return news
 
@@ -190,7 +190,7 @@ def intel(g,prev,changes):
     articles+=reports.get(g['code'],[])
     if g['code'] in news_errors:g['issues'].append('联赛新闻')
     articles+=request('聚合新闻',lambda:bulletins(g),[])
-    headlines={};g['trusted']=[]
+    headlines={};g['links']=[];g['trusted']=[]
     for n in articles:
         title=n.get('headline') or ''
         try:published=parse(n.get('published') or n.get('lastModified'))
@@ -201,6 +201,8 @@ def intel(g,prev,changes):
         if not isinstance(source,str):source='ESPN'
         if norm(source) in ('espn','bbc','bbc sport','sky sports','reuters','the guardian','ap news','associated press','the athletic'):
             g['trusted'].append(norm(title))
+        link=n.get('url') or (((n.get('links') or {}).get('web') or {}).get('href'))
+        if safe_article(link) and norm(title) not in headlines:g['links'].append((title,link,source+' · '+fmt(published)))
         headlines.setdefault(norm(title),(title,fmt(published)+' · '+source))
     g['news']=[stamp+' '+t for t,stamp in headlines.values()][:6]
     for i,team in enumerate(g['teams']):
@@ -246,18 +248,19 @@ def compute(g):
         try:intel(g,prev,changes)
         except Exception as e:g['issues'].append('部分情报解析');print(g['id'],str(e)[:100])
     if 'p' not in g:return
+    weight=.50 if g['code'] in ('eng.1','esp.1','ita.1','fra.1','ger.1') else .10
     market=g.get('odds')
     if market:
         market['time']=fmt(now)
         if g.get('first',{}).get('source')!=market['source']:g['first']=market
-        g['notes'].append('同源三项去水概率占 10%')
+        g['notes'].append(f'市场去水概率权重 {weight:.0%}')
     delta=[max(-.12,min(.12,sum(v for team,v,label in changes if team==i))) for i in (0,1)]
     g['reasons']=[label+' · '+['主','客'][team]+f'队进球均值 {v:+.1%}' for team,v,label in changes]
     g['a']={k:g[k] for k in ('mu','p','pick','top','chosen')}
-    if any(delta) or market:g.update(dist([m*(1+d) for m,d in zip(g['mu'],delta)],market and market['p']))
+    if any(delta) or market:g.update(dist([m*(1+d) for m,d in zip(g['mu'],delta)],market and market['p'],weight))
     g['changed']=max(abs(a-b) for a,b in zip(g['a']['p'],g['p']))>1e-7
     g['at']=dt.datetime.now(BJ).isoformat()
-    g['version']=3
+    g['version']=4
 reports={};news_errors=set()
 def news_feed(code):
     try:reports[code]=get(code+'/news?limit=60').get('articles') or []
@@ -278,7 +281,7 @@ for r in rows:
     old=book.get(r['id'])
     if old and (old['date']!=r['date'] or old['teams']!=r['teams'] or old['goals']):old=None
     phase=next((str(m) for m in [15,60,180] if delta<=m),now.strftime('%Y%m%d')+('pm' if now.hour>=15 else 'am' if now.hour>=9 else 'early'))
-    if old and old.get('version')==3 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
+    if old and old.get('version')==4 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
         games.append(old);continue
     r.update(model(history,r),phase=phase,near=delta<=2160)
     if old and 'first' in old:r['first']=old['first']
@@ -296,8 +299,58 @@ games.sort(key=lambda r:r['date'])
 print('B updates',len(refresh),'changed',sum(bool(g.get('changed')) for g in games),'injuries',sum(bool(g.get('injury')) for g in games),'news',sum(bool(g.get('press')) for g in games))
 done=sorted([r for r in book.values() if r['goals']],key=lambda r:r['date'],reverse=True)
 print('Matches',len(games),'predictions',sum('p' in r for r in games),'settled',len(done))
-ledger.write_text(json.dumps(dict(games=book,history={k:v for k,v in cache.items() if k[-8:]>= (now-dt.timedelta(days=126)).strftime('%Y%m%d')}),ensure_ascii=False))
 names=dict(item.split('=') for item in 'Atalanta=亚特兰大;Genoa=热那亚;Juventus=尤文图斯;Monza=蒙扎;Hull City=赫尔城;Tottenham Hotspur=热刺;Espanyol=西班牙人;Celta Vigo=塞尔塔;Frosinone=弗罗西诺内;Lazio=拉齐奥;Bayern Munich=拜仁慕尼黑;Werder Bremen=云达不来梅;Lecce=莱切;Internazionale=国际米兰;West Bromwich Albion=西布朗;Sheffield United=谢菲尔德联;Brentford=布伦特福德;Newcastle United=纽卡斯尔联;Birmingham City=伯明翰;West Ham United=西汉姆联;Bristol City=布里斯托尔城;Cardiff City=卡迪夫城;Millwall=米尔沃尔;Charlton Athletic=查尔顿;Swansea City=斯旺西;Preston North End=普雷斯顿;Watford=沃特福德;Bolton Wanderers=博尔顿;Sevilla=塞维利亚;Racing Santander=桑坦德竞技;Sassuolo=萨索洛;Parma=帕尔马;Bayer Leverkusen=勒沃库森;Eintracht Frankfurt=法兰克福;FC Augsburg=奥格斯堡;SC Paderborn 07=帕德博恩;Mainz=美因茨;FC Cologne=科隆;SV Elversberg=埃尔弗斯贝格;Hamburg SV=汉堡;AFC Bournemouth=伯恩茅斯;Coventry City=考文垂;Leeds United=利兹联;Fulham=富勒姆;Manchester City=曼城;Burnley=伯恩利;Stoke City=斯托克城;Derby County=德比郡;Lincoln City=林肯城;Middlesbrough=米德尔斯堡;Portsmouth=朴茨茅斯;Norwich City=诺维奇;Wolverhampton Wanderers=狼队;Southampton=南安普顿;Blackburn Rovers=布莱克本;Wrexham=雷克瑟姆;Queens Park Rangers=女王公园巡游者;Valencia=瓦伦西亚;AC Milan=AC米兰;Como=科莫;Liverpool=利物浦;Osasuna=奥萨苏纳;Villarreal=比利亚雷亚尔;RB Leipzig=莱比锡;Borussia Dortmund=多特蒙德;AS Roma=罗马;Barcelona=巴塞罗那;Real Sociedad=皇家社会;Fiorentina=佛罗伦萨;Bologna=博洛尼亚;Rayo Vallecano=巴列卡诺;Málaga=马拉加;Brighton & Hove Albion=布莱顿;Ipswich Town=伊普斯维奇;Nottingham Forest=诺丁汉森林;Everton=埃弗顿;Sunderland=桑德兰;Crystal Palace=水晶宫;Torino=都灵;Cagliari=卡利亚里;Venezia=威尼斯;SC Freiburg=弗赖堡;VfB Stuttgart=斯图加特;Atlético Madrid=马德里竞技;Arsenal=阿森纳;Manchester United=曼联;1. FC Union Berlin=柏林联合;TSG Hoffenheim=霍芬海姆;Udinese=乌迪内斯;Alavés=阿拉维斯;Elche=埃尔切;Getafe=赫塔费;Levante=莱万特;Schalke 04=沙尔克04;Borussia Mönchengladbach=门兴;Napoli=那不勒斯;Deportivo=拉科鲁尼亚;Real Madrid=皇家马德里;Chelsea=切尔西;Paris Saint-Germain=巴黎圣日耳曼;Marseille=马赛;Lyon=里昂;AS Monaco=摩纳哥;Lille=里尔;Nice=尼斯;Rennes=雷恩;Lens=朗斯;Strasbourg=斯特拉斯堡'.split(';'))
+from urllib.parse import urljoin,urlsplit
+def safe_article(url):
+    try:
+        u=urlsplit(url)
+        return u.scheme=='https' and u.netloc in ('news.zhibo8.com','news.zhibo8.cc','www.espn.com','www.espn.co.uk','news.google.com') and u.path.startswith(('/zuqiu/','/soccer/','/rss/articles/','/articles/')) and '\\' not in url
+    except Exception:return False
+def chinese_feed():
+    import gzip
+    url='https://news.zhibo8.com/zuqiu/more.htm'
+    articles={}
+    try:
+        with net.urlopen(url,timeout=12) as f:raw=f.read(8000000)
+        if raw[:2]==b'\x1f\x8b':raw=gzip.decompress(raw)
+        page=raw.decode('utf-8','replace')
+        if page.count('�')>500:page=raw.decode('gb18030','replace')
+        for link,body in re.findall(r"""<a\b[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>""",page,re.S|re.I):
+            href=urljoin(url,html.unescape(link)).replace('http://','https://',1)
+            day=re.search(r'/zuqiu/(\d{4}-\d\d-\d\d)/',href)
+            if not day or not safe_article(href) or not (now-dt.timedelta(days=2)).date().isoformat()<=day[1]<=now.date().isoformat():continue
+            title=html.unescape(re.sub('<[^>]*>','',body)).strip()
+            if 6<=len(title)<=110 and not re.search('竞彩|投注|推荐方案|足彩|博彩',title):articles[href]=(title,day[1][5:])
+    except Exception as e:print('Chinese feed',str(e)[:100])
+    print('Chinese articles',len(articles))
+    return articles
+cn=chinese_feed()
+aliases={'皇家马德里':'皇马','巴塞罗那':'巴萨','国际米兰':'国米','马德里竞技':'马竞','尤文图斯':'尤文','拜仁慕尼黑':'拜仁','巴黎圣日耳曼':'巴黎圣日耳曼','多特蒙德':'多特','西汉姆联':'西汉姆','曼联':'曼联','亚特兰大':'亚特兰大','纽卡斯尔联':'纽卡'}
+def articles_for(g):
+    result=[]
+    terms=[names.get(g[k],g[k]) for k in ('home','away')]
+    for word in terms:
+        for url,(title,day) in cn.items():
+            if (word in title or aliases.get(word,word) in title) and not (word=='罗马' and '罗马诺' in title and '罗马' not in title.replace('罗马诺','')):
+                result.append((title,url,'直播吧 · '+day));break
+    for url,(title,day) in cn.items():
+        if all(word in title or aliases.get(word,word) in title for word in terms):result.insert(0,(title,url,'直播吧 · '+day));break
+    return list(dict.fromkeys(result))[:3]
+def news_html(g):
+    result=articles_for(g) if not g['goals'] else g.get('cn',[])
+    extra=g.get('links',[])
+    rows=[]
+    for title,url,source in list(result)+extra[:max(0,3-len(result))]:
+        if safe_article(url):
+            rows.append(f'<a class="story" href="{html.escape(url,quote=True)}" target="_blank" rel="noopener noreferrer">{esc(title)} ↗<small>{esc(source)}</small></a>')
+    query=' '.join(names.get(g[k],g[k]) for k in ('home','away'))+' 足球 赛前 新闻'
+    search='https://www.baidu.com/s?'+urlencode(dict(wd=query))
+    return '<details class="news"><summary>相关新闻'+(' · '+str(len(rows)) if rows else '')+'</summary>'+''.join(rows)+f'<a class="search" href="{html.escape(search)}" target="_blank" rel="noopener noreferrer">搜索双方中文报道 ↗</a></details>'
+
+for g in games:
+    if dt.datetime.now(BJ)<parse(g['date']):g['cn']=articles_for(g)
+ledger.write_text(json.dumps(dict(games=book,history={k:v for k,v in cache.items() if k[-8:]>= (now-dt.timedelta(days=126)).strftime('%Y%m%d')}),ensure_ascii=False))
+
 esc=lambda s:html.escape(names.get(str(s),str(s)))
 def verdict(g):
     a,b=g['goals']
@@ -341,21 +394,22 @@ def card(g):
     chosen='精选' if g.get('chosen') else ''
     title=esc(g['home'])+' <i>vs</i> '+esc(g['away'])
     s=f'<article data-l="{league}" data-day="{t[:10]}" data-pick="{chosen}"><small>{league}　{t}</small> <em>{chosen}</em><h2>{title}</h2>'
-    if 'p' not in g:return s+'近期样本不足，暂不预测</article>'
+    if 'p' not in g:return s+news_html(g)+'近期样本不足，暂不预测</article>'
     if g['goals']:
         a,b=g['goals']
         s+=f'<p>完场 {a}:{b} · '+('胜平负命中' if verdict(g)==g['pick'] else '胜平负未中')+' · '+('比分前三命中' if [a,b] in [list(x[1:]) for x in g['top']] else '比分前三未中')+'</p>'
     s+='<div>'+''.join(f'<span class="c{int(i==g["pick"])}">{label} {p:.1%}</span>' for i,(label,p) in enumerate(zip(['主胜','平局','客胜'],g['p'])))+'</div>'
-    s+='<small>比分预测 · 主队在前</small><div>'+''.join(f'<b>{a}:{b} <small>{p:.1%}</small></b>' for p,a,b in g['top'])+'</div>'
+    s+='<small>预测比分</small><div>'+''.join(f'<b>{a}:{b} <small>{p:.1%}</small></b>' for p,a,b in g['top'])+'</div>'
     if g.get('a'):
         a=g['a']
-        if a['pick']!=g['pick']:s+='<p>两版判断不同，建议核对赛前信息</p>'
-        elif max(g['p'])-sorted(g['p'])[-2]<.08:s+='<p>前两项相差不足 8 个百分点，方向不明确</p>'
-        s+='<small>'+('B 情报修正 · ' if g['changed'] else 'B 与基础版一致 · ')+('已进入临场监测' if g['near'] else '赛前36小时内补查消息')+'</small>'
+        s+=news_html(g)
+        s+='<details><summary>预测依据</summary>'
+        if a['pick']!=g['pick']:s+='<p>两版判断不同</p>'
+        elif max(g['p'])-sorted(g['p'])[-2]<.08:s+='<p>前两项概率接近</p>'
         if g['issues']:s+='<p>未读取：'+esc('、'.join(g['issues']))+'</p>'
         if g['reasons'] or g.get('odds'):
             s+='<p>'+esc('；'.join(g['reasons']+(['市场三项概率'] if g.get('odds') else [])))+'</p>'
-        s+='<details><summary>比较 A 基础版与 B 情报版</summary>'
+        s+='<p>基础版 → 情报版</p>'
         for label,x in [('主胜',0),('平局',1),('客胜',2)]:
             s+=f"<p>{label}　{a['p'][x]:.1%} → {g['p'][x]:.1%}　{100*(g['p'][x]-a['p'][x]):+.2f} 个百分点</p>"
         s+='<p>A 比分：'+' · '.join(f'{h}:{v} {p:.1%}' for p,h,v in a['top'])+'</p>'
@@ -365,26 +419,23 @@ def card(g):
             s+='<p>市场概率较首次采集变化（主 / 平 / 客）：'+' / '.join(f'{x:+.1f}' for x in shifts)+' 个百分点</p>'
             for label,o in [('首次采集',g['first']),('本次采集',g['odds'])]:
                 s+='<p>'+label+' '+esc(o['source'])+' '+esc(o.get('time',''))+' · 美式主 / 平 / 客 '+esc(' / '.join(map(str,o['line'])))+'</p>'
-        s+='<p>天气：'+esc(g.get('weather','暂无可核实预报'))+'</p></details>'
-    else:s+='<small>旧版记录，不计入配对</small>'
-    s+='<details><summary>近况、交锋与赛前消息</summary>'
+        if g.get('weather'):s+='<p>天气：'+esc(g['weather'])+'</p>'
+    else:s+=news_html(g)+'<details><summary>预测依据</summary>'
     for team,f,m in zip([g['home'],g['away']],g['form'],g['mu']):s+=f'<p>{esc(team)} · {f} · 预计进球 {m:.2f}</p>'
     s+='<small>近况从左到右由近到远</small>'
-    for k,label in [('h2h','近期交锋'),('news','相关新闻'),('inj','伤停'),('xi','首发')]:
-        s+='<p>'+label+'：'+('<br>'.join(map(esc,g.get(k,[]))) or '暂无可核实记录')+'</p>'
+    for k,label in [('h2h','近期交锋'),('inj','伤停'),('xi','首发')]:
+        if g.get(k):s+='<p>'+label+'：'+'<br>'.join(map(esc,g[k]))+'</p>'
     if str(g['id']).isdigit():s+=f'<p><a href="https://www.espn.com/soccer/match/_/gameId/{g["id"]}">ESPN 比赛资料 ↗</a></p>'
-    import urllib.parse as u
-    for team in (g['home'],g['away']):
-        s+=f'<a href="https://www.baidu.com/s?wd={u.quote(names.get(team,team)+" 足球 伤停 最新消息")}">{esc(team)} 新闻搜索 ↗</a> '
-    return s+'</details><small>赛前计算 '+fmt(parse(g['at']))+'</small></article>'
+    return s+'<small>计算于 '+fmt(parse(g['at']))+'</small></details></article>'
 out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛前 · 七日足球预测</title>
 <style>
 *{box-sizing:border-box}body{margin:auto;max-width:990px;background:#f2f5f4;color:#112d30;font:15px/1.6 system-ui;padding:18px}header{background:#103539;color:#fff;padding:22px;border-radius:18px}h1,h2{margin:6px 0}h2{font-size:18px}i,small{opacity:.75}header small{color:#a9ffe1}button,select{border:1px solid #d4dede;border-radius:10px;background:white;color:#174743;padding:10px;font:inherit;cursor:pointer}button{float:right}nav{display:flex;gap:6px;flex-wrap:wrap;margin:15px 0}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:13px;align-items:start}article{background:white;padding:17px;border-radius:16px;overflow-wrap:anywhere;border:1px solid #dce5e3}div{display:flex;justify-content:space-between;gap:4px;margin:9px 0}span{background:#f2f5f4;padding:8px 1px;text-align:center;flex:1;border-radius:8px;font-size:clamp(12px,3.6vw,15px)}.c1{color:white;background:#00775d}summary,a,em{color:#00775d;cursor:pointer}details{border-top:1px solid #eee;margin:12px 0;padding-top:9px}em{float:right}footer{margin:22px 0}
-</style><header><button onclick="location.reload()">刷新</button><small>MATCHDAY　 /　北京时间</small><h1>七日足球预测</h1><small>情报版 B　/　与基础版 A 同步对照</small><br>"""
-out+=fmt(now)+f' 同步 · {len(games)} 场赛程 · {len(done)} 场已结算</header>'
+header{padding:16px 20px}h1{font-size:23px}i{font:12px system-ui;color:#647977}details{margin:0;padding:9px 0}article{padding:15px 17px 6px}summary{font-size:14px;font-weight:600}em{font-style:normal;font-size:12px;background:#e0f6ec;padding:1px 8px;border-radius:6px}em:empty{display:none}.story,.search{display:block;text-decoration:none;padding:10px 0}.story{border-bottom:1px solid #edf2ef;color:#173d3b}.story small{display:block;color:#526e68}.search{font-size:13px}#count{font-size:13px;color:#56706d;margin:6px 0 10px}nav{margin:6px 0}select{flex:1;min-width:0;font-size:14px;padding:9px 4px}body>details{border:0}footer{font-size:13px}@media(max-width:500px){body{padding:10px}header{padding:13px}h2{font-size:17px}}
+</style><header><button onclick="location.reload()">刷新</button><h1>七日足球预测</h1><small>北京时间 · """
+out+=fmt(now)[5:]+' 更新</small></header>'
 bad=[leagues[c] for c,v in data.items() if v is None or c in missing]
 if bad:out+='<p>部分赛程读取失败：'+'、'.join(bad)+'</p>'
-out+='<p>已调整 '+str(sum(bool(x.get('changed')) for x in games))+' 场　新闻参与 '+str(sum(bool(x.get('press')) for x in games))+' 场　伤停参与 '+str(sum(bool(x.get('injury')) for x in games))+' 场</p>'
+out+='<details><summary>预测成绩与回测</summary><p>已调整 '+str(sum(bool(x.get('changed')) for x in games))+' 场　新闻参与 '+str(sum(bool(x.get('press')) for x in games))+' 场　伤停参与 '+str(sum(bool(x.get('injury')) for x in games))+' 场</p>'
 out+='<p>胜平负命中 '+stats(done)+'　近七日精选 '+stats([g for g in done if g['chosen'] and now-parse(g['date'])<=dt.timedelta(days=7)])+'</p>'
 if done:
     exact=[next((i for i,x in enumerate(g['top']) if list(x[1:])==g['goals']),3) for g in done]
@@ -398,11 +449,11 @@ for low,high in [(0,.45),(.45,.55),(.55,.65),(.65,1.01)]:
         out+=f'<p>{low:.0%} 至 {min(1,high):.0%} · 平均预测 {sum(max(x["p"]) for x in group)/len(group):.1%} · 实际 {stats(group)}</p>'
 if not any(g.get('a') for g in done):out+='<p>等待首场结算</p>'
 out+='</details>'
-out+='<nav><select id="mode" aria-label="视图"><option>全部赛程</option><option>赛前精选</option><option>赛后复盘</option></select>'
+out+='</details><nav><select id="mode" aria-label="视图"><option>全部赛程</option><option>赛前精选</option><option>赛后复盘</option></select>'
 for k,options in [('league',['全部联赛',*leagues.values()]),('day',['全部日期',*sorted(set(fmt(parse(g['date']))[:10] for g in games))])]:
     out+=f'<select id="{k}" aria-label="{options[0]}">'+''.join('<option>'+v+'</option>' for v in options)+'</select>'
 out+='</nav><p id="count"></p><main>'+''.join(map(card,games))+'</main><main hidden style="display:none">'+''.join(map(card,done))+'</main>'
-out+="""<footer>数据来自 ESPN 公开赛程，常规时间胜平负。根据近125天内最近12场可用比赛加权估算攻防，泊松模型计算比分；不同赛事权重下调。精选为最高概率至少65%，并非实测命中率。展示 B 版。赛前36小时内核对 ESPN 和 Google 新闻聚合的 近72小时消息、首发、伤停及三项赔率。只采纳白名单媒体标题中明确指向本场的缺阵消息。仅上场首发的明确缺阵按位置计一次；首发变动、短休及极端天气按实验规则修正进球均值，每队合计上限 ±12%。可用时混合10%去水市场概率。未核实战意、传闻不计。<a href="https://open-meteo.com/">天气 Open-Meteo</a>。独立版从上线起单独统计。刷新仅加载最新发布版本。</footer>
+out+="""<footer><details><summary>数据来源与计算方法</summary>数据来自 ESPN 公开赛程，常规时间胜平负。根据近125天内最近12场可用比赛加权估算攻防，泊松模型计算比分；不同赛事权重下调。精选为最高概率至少65%，并非实测命中率。展示 B 版。赛前36小时内核对 ESPN 和 Google 新闻聚合的 近72小时消息、首发、伤停及三项赔率。只采纳白名单媒体标题中明确指向本场的缺阵消息。仅上场首发的明确缺阵按位置计一次；首发变动、短休及极端天气按实验规则修正进球均值，每队合计上限 ±12%。可用时混合去水市场概率（五大联赛试用50%，其他赛事10%）。中文报道仅供阅读，未直接计权。未核实战意、传闻不计。<a href="https://open-meteo.com/">天气 Open-Meteo</a>。独立版从上线起单独统计。刷新仅加载最新发布版本。</details></footer>
 <script>
 const [mode,league,day]=document.querySelectorAll('select');
 function filter(){
