@@ -7,20 +7,45 @@ parse=lambda t:dt.datetime.fromisoformat(t.replace('Z','+00:00')).astimezone(BJ)
 leagues=dict(zip('eng.1 esp.1 ger.1 ita.1 fra.1 eng.2 uefa.champions uefa.europa'.split(),'英超 西甲 德甲 意甲 法甲 英冠 欧冠 欧联'.split()))
 base='https://site.api.espn.com/apis/site/v2/sports/soccer/'
 def get(url):
-    with net.urlopen(base+url,timeout=14) as f:return json.load(f)
+    import gzip
+    with net.urlopen(base+url,timeout=10) as f:raw=f.read()
+    return json.loads(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
+ledger=P('ledger.json')
+saved=json.loads(ledger.read_text()) if ledger.exists() else {}
+cache=saved.get('history',{})
+missing=[ ]
 def schedule(code):
     try:
         days=lambda n:(now+dt.timedelta(days=n)).strftime('%Y%m%d')
         rows=[]
         events={}
-        for start in range(-125,9,14):
-            for e in get(code+'/scoreboard?limit=100&dates='+days(start)+'-'+days(min(8,start+13)))['events']:events[e['id']]=e
+        today=get(code+'/scoreboard?dates='+days(0))
+        calendar=today['leagues'][0].get('calendar',[])
+        dates={v[:10].replace('-','') for v in calendar if isinstance(v,str)}
+        if not dates:dates={days(i) for i in range(-125,9) if (now+dt.timedelta(days=i)).weekday() in [4,5,6]}
+        dates.update(days(i) for i in range(-2,9))
+        for day in sorted(dates,reverse=True):
+            if not days(-125)<=day<=days(8):continue
+            key=code+day
+            if key in cache:
+                rows.extend(cache[key]);continue
+            try:
+                start=len(rows)
+                feed=today if day==days(0) else get(code+'/scoreboard?dates='+day)
+                for e in feed['events']:events[e['id']]=e
+            except Exception as ex:missing.append(code);print(code,day,str(ex))
         for e in events.values():
             c=e['competitions'][0]
             h,a=sorted(c['competitors'],key=lambda r:r['homeAway']!='home')
             st=e['status']['type']
             if st['name'] not in ('STATUS_FULL_TIME','STATUS_SCHEDULED','STATUS_FINAL','STATUS_IN_PROGRESS'):continue
             rows.append(dict(id=e['id'],date=e['date'],code=code,home=h['team']['displayName'],away=a['team']['displayName'],teams=[h['id'],a['id']],goals=[int(h['score']),int(a['score'])] if st['completed'] else None,pre=st['state']=='pre'))
+        for r in rows:
+            day=r['date'][:10].replace('-','')
+            key=code+day
+            if day<days(-2) and r['goals']:
+                if r not in cache.setdefault(key,[]):cache[key].append(r)
+        rows=list({r['id']:r for r in rows}.values())
         print(code,len(rows),sum(x['pre'] for x in rows))
         return rows
     except Exception as ex:print(code,str(ex),ex.read(250) if hasattr(ex,'read') else '');return None
@@ -69,8 +94,7 @@ with cf.ThreadPoolExecutor(4) as pool:
 if not any(data.values()):raise RuntimeError('No fixtures returned')
 rows=sorted([r for group in data.values() for r in group or []],key=lambda r:r['date'])
 history=[r for r in rows if r['goals'] and parse(r['date'])<now]
-ledger=P('ledger.json')
-book=json.loads(ledger.read_text()) if ledger.exists() else {}
+book=saved.get('games',{})
 for r in history:
     old=book.get(r['id'])
     if old and old['date']==r['date'] and old['teams']==r['teams'] and parse(old['at'])<parse(r['date']):old['goals']=r['goals']
@@ -90,7 +114,7 @@ for r in rows:
 with cf.ThreadPoolExecutor(4) as pool:list(pool.map(info,refresh))
 done=sorted([r for r in book.values() if r['goals']],key=lambda r:r['date'],reverse=True)
 print('Matches',len(games),'predictions',sum('p' in r for r in games),'settled',len(done))
-ledger.write_text(json.dumps(book,ensure_ascii=False,indent=1))
+ledger.write_text(json.dumps(dict(games=book,history={k:v for k,v in cache.items() if k[-8:]>= (now-dt.timedelta(days=126)).strftime('%Y%m%d')}),ensure_ascii=False))
 esc=lambda s:html.escape(str(s))
 def verdict(g):
     a,b=g['goals']
@@ -125,7 +149,7 @@ out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewp
 *{box-sizing:border-box}body{margin:auto;max-width:990px;background:#f2f5f4;color:#112d30;font:15px/1.6 system-ui;padding:18px}header{background:#103539;color:#fff;padding:22px;border-radius:18px}h1,h2{margin:6px 0}h2{font-size:18px}i,small{opacity:.75}header small{color:#a9ffe1}button,select{border:1px solid #d4dede;border-radius:10px;background:white;color:#174743;padding:10px;font:inherit;cursor:pointer}button{float:right}nav{display:flex;gap:6px;flex-wrap:wrap;margin:15px 0}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:13px;align-items:start}article{background:white;padding:17px;border-radius:16px;overflow-wrap:anywhere;border:1px solid #dce5e3}div{display:flex;justify-content:space-between;gap:4px;margin:9px 0}span{background:#f2f5f4;padding:8px 1px;text-align:center;flex:1;border-radius:8px;font-size:clamp(12px,3.6vw,15px)}.c1{color:white;background:#00775d}summary,a,em{color:#00775d;cursor:pointer}details{border-top:1px solid #eee;margin:12px 0;padding-top:9px}em{float:right}footer{margin:22px 0}
 </style><header><button onclick="location.reload()">刷新</button><small>MATCHDAY　 /　北京时间</small><h1>七日足球预测</h1>"""
 out+=fmt(now)+f' 同步 · {len(games)} 场赛程 · {len(done)} 场已结算</header>'
-bad=[leagues[c] for c,v in data.items() if v is None]
+bad=[leagues[c] for c,v in data.items() if v is None or c in missing]
 if bad:out+='<p>本轮读取失败：'+'、'.join(bad)+'</p>'
 out+='<p>全部命中 '+stats(done)+'　近七日精选 '+stats([g for g in done if g['chosen'] and now-parse(g['date'])<=dt.timedelta(days=7)])+'</p>'
 out+='<nav><select id="mode" aria-label="视图"><option>全部赛程</option><option>赛前精选</option><option>赛后复盘</option></select>'
