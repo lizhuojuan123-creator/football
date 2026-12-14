@@ -11,7 +11,17 @@ def get(url):
     with net.urlopen(base+url,timeout=10) as f:raw=f.read()
     return json.loads(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
 ledger=P('ledger.json')
-saved=json.loads(ledger.read_text()) if ledger.exists() else {}
+def restore():
+    if ledger.exists():return json.loads(ledger.read_text())
+    # Public backup from this exact Pages origin. Do not replace an unavailable archive with empty results.
+    import gzip
+    with net.urlopen('https://lizhuojuan123-creator.github.io/football/ledger.json',timeout=25) as f:
+        raw=f.read()
+    backup=json.loads(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
+    if not isinstance(backup.get('games'),dict) or not isinstance(backup.get('history'),dict):raise ValueError('Invalid archive')
+    print('Recovered public archive',len(backup['games']))
+    return backup
+saved=restore()
 cache=saved.get('history',{})
 missing=[ ]
 def schedule(code):
@@ -147,6 +157,23 @@ def weather(g,city,changes):
     if r>=5 or w>=35 or t>=35 or t<=-8:
         for i in (0,1):changes.append((i,-.03,'极端天气'))
 
+def bulletins(g):
+    import xml.etree.ElementTree as ET
+    import email.utils,gzip
+    query='"'+g['home']+'" "'+g['away']+'" (injury OR lineup OR suspension OR preview OR team news) when:3d'
+    url='https://news.google.com/rss/search?'+urlencode(dict(q=query,hl='en-GB',gl='GB',ceid='GB:en'))
+    with net.urlopen(url,timeout=8) as f:raw=f.read(2000000)
+    root=ET.fromstring(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
+    news=[]
+    for item in root.findall('./channel/item')[:20]:
+        try:
+            published=email.utils.parsedate_to_datetime(item.findtext('pubDate')).isoformat()
+            title=item.findtext('title').rsplit(' - ',1)[0]
+            source=item.findtext('source') or '聚合报道'
+            news.append(dict(headline=title,published=published,source=source))
+        except (TypeError,ValueError,AttributeError):continue
+    return news
+
 def intel(g,prev,changes):
     def request(label,fn,default):
         try:return fn()
@@ -162,14 +189,19 @@ def intel(g,prev,changes):
     articles=[o.get('article') or {}]+((o.get('news') or {}).get('articles') or [])
     articles+=reports.get(g['code'],[])
     if g['code'] in news_errors:g['issues'].append('联赛新闻')
-    headlines={}
+    articles+=request('聚合新闻',lambda:bulletins(g),[])
+    headlines={};g['trusted']=[]
     for n in articles:
         title=n.get('headline') or ''
         try:published=parse(n.get('published') or n.get('lastModified'))
         except Exception:continue
         if not 0<=(now-published).total_seconds()<=72*3600:continue
         if not any(' '+norm(t)+' ' in ' '+norm(title)+' ' for t in (g['home'],g['away'])):continue
-        headlines[norm(title)]=(title,fmt(published))
+        source=n.get('source') or 'ESPN'
+        if not isinstance(source,str):source='ESPN'
+        if norm(source) in ('espn','bbc','bbc sport','sky sports','reuters','the guardian','ap news','associated press','the athletic'):
+            g['trusted'].append(norm(title))
+        headlines.setdefault(norm(title),(title,fmt(published)+' · '+source))
     g['news']=[stamp+' '+t for t,stamp in headlines.values()][:6]
     for i,team in enumerate(g['teams']):
         side=['主队','客队'][i]
@@ -178,7 +210,7 @@ def intel(g,prev,changes):
         last=prev[i]
         if not last:continue
         baseline=starting(request(side+'上场阵容',lambda:summary(last),{}),team)
-        if not baseline:continue
+        if not baseline:g['notes'].append(side+'上场完整首发未取得，不使用缺阵与轮换系数')
         absent={}
         for x in o.get('injuries') or []:
             if str((x.get('team') or {}).get('id'))!=str(team):continue
@@ -188,7 +220,7 @@ def intel(g,prev,changes):
                 if not player:continue
                 g['inj'].append(side+' '+player+' '+status)
                 if norm(status) in ('out','suspended','ruled out'):absent[norm(player)]='伤停名单'
-        if current:
+        if current and baseline:
             swaps=len(set(map(norm,baseline))-set(map(norm,current)))
             g['notes'].append(side+f'首发变动 {swaps} 人')
             if swaps>=5:changes.append((i,-.025,side+'大幅轮换'))
@@ -197,7 +229,7 @@ def intel(g,prev,changes):
             source=absent.get(norm(player))
             opponent=[g['away'],g['home']][i]
             for title,stamp in headlines.values():
-                if headline_out(title,player,opponent):
+                if norm(title) in g['trusted'] and headline_out(title,player,opponent):
                     source='明确报道'
                     evidence=stamp+' '+title
                     if evidence not in g['news']:g['news'].append(evidence)
@@ -216,6 +248,7 @@ def compute(g):
     if 'p' not in g:return
     market=g.get('odds')
     if market:
+        market['time']=fmt(now)
         if g.get('first',{}).get('source')!=market['source']:g['first']=market
         g['notes'].append('同源三项去水概率占 10%')
     delta=[max(-.12,min(.12,sum(v for team,v,label in changes if team==i))) for i in (0,1)]
@@ -224,7 +257,7 @@ def compute(g):
     if any(delta) or market:g.update(dist([m*(1+d) for m,d in zip(g['mu'],delta)],market and market['p']))
     g['changed']=max(abs(a-b) for a,b in zip(g['a']['p'],g['p']))>1e-7
     g['at']=dt.datetime.now(BJ).isoformat()
-    g['version']=2
+    g['version']=3
 reports={};news_errors=set()
 def news_feed(code):
     try:reports[code]=get(code+'/news?limit=60').get('articles') or []
@@ -245,7 +278,7 @@ for r in rows:
     old=book.get(r['id'])
     if old and (old['date']!=r['date'] or old['teams']!=r['teams'] or old['goals']):old=None
     phase=next((str(m) for m in [15,60,180] if delta<=m),now.strftime('%Y%m%d')+('pm' if now.hour>=15 else 'am' if now.hour>=9 else 'early'))
-    if old and old.get('version')==2 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
+    if old and old.get('version')==3 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
         games.append(old);continue
     r.update(model(history,r),phase=phase,near=delta<=2160)
     if old and 'first' in old:r['first']=old['first']
@@ -316,6 +349,8 @@ def card(g):
     s+='<small>比分预测 · 主队在前</small><div>'+''.join(f'<b>{a}:{b} <small>{p:.1%}</small></b>' for p,a,b in g['top'])+'</div>'
     if g.get('a'):
         a=g['a']
+        if a['pick']!=g['pick']:s+='<p>两版判断不同，建议核对赛前信息</p>'
+        elif max(g['p'])-sorted(g['p'])[-2]<.08:s+='<p>前两项相差不足 8 个百分点，方向不明确</p>'
         s+='<small>'+('B 情报修正 · ' if g['changed'] else 'B 与基础版一致 · ')+('已进入临场监测' if g['near'] else '赛前36小时内补查消息')+'</small>'
         if g['issues']:s+='<p>未读取：'+esc('、'.join(g['issues']))+'</p>'
         if g['reasons'] or g.get('odds'):
@@ -326,8 +361,10 @@ def card(g):
         s+='<p>A 比分：'+' · '.join(f'{h}:{v} {p:.1%}' for p,h,v in a['top'])+'</p>'
         s+='<p>'+'<br>'.join(map(esc,g['notes']))+'</p>'
         if g.get('odds'):
+            shifts=[100*(a-b) for a,b in zip(g['odds']['p'],g['first']['p'])]
+            s+='<p>市场概率较首次采集变化（主 / 平 / 客）：'+' / '.join(f'{x:+.1f}' for x in shifts)+' 个百分点</p>'
             for label,o in [('首次采集',g['first']),('本次采集',g['odds'])]:
-                s+='<p>'+label+' '+esc(o['source'])+' · 美式主 / 平 / 客 '+esc(' / '.join(map(str,o['line'])))+'</p>'
+                s+='<p>'+label+' '+esc(o['source'])+' '+esc(o.get('time',''))+' · 美式主 / 平 / 客 '+esc(' / '.join(map(str,o['line'])))+'</p>'
         s+='<p>天气：'+esc(g.get('weather','暂无可核实预报'))+'</p></details>'
     else:s+='<small>旧版记录，不计入配对</small>'
     s+='<details><summary>近况、交锋与赛前消息</summary>'
@@ -347,17 +384,25 @@ out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewp
 out+=fmt(now)+f' 同步 · {len(games)} 场赛程 · {len(done)} 场已结算</header>'
 bad=[leagues[c] for c,v in data.items() if v is None or c in missing]
 if bad:out+='<p>部分赛程读取失败：'+'、'.join(bad)+'</p>'
+out+='<p>已调整 '+str(sum(bool(x.get('changed')) for x in games))+' 场　新闻参与 '+str(sum(bool(x.get('press')) for x in games))+' 场　伤停参与 '+str(sum(bool(x.get('injury')) for x in games))+' 场</p>'
 out+='<p>胜平负命中 '+stats(done)+'　近七日精选 '+stats([g for g in done if g['chosen'] and now-parse(g['date'])<=dt.timedelta(days=7)])+'</p>'
 if done:
     exact=[next((i for i,x in enumerate(g['top']) if list(x[1:])==g['goals']),3) for g in done]
     out+=f'<p>首选比分命中 {exact.count(0)}/{len(done)}　前三比分命中 {sum(v<3 for v in exact)}/{len(done)}</p>'
 out+='<details><summary>双模型实测 · 命中率与 Brier</summary><p>只统计开赛前同时保存的 A、B 两版。三项概率平方误差之和取平均，越低越好。样本少时不判断优劣。</p>'+compare(done)+'</details>'
 out+='<details><summary>近30天历史回测 · 仅赛程负荷</summary><p>按开球顺序模拟，仅采用至少提前3小时开球的已完赛数据，受125天数据窗口限制。无历史新闻、天气和赔率快照，不等同于线上实测。</p>'+replay()+'</details>'
+out+='<details><summary>预测概率校准 · 线上记录</summary><p>比较每档最高概率与实际命中率。小样本仅展示，不用来自动放大概率。</p>'
+for low,high in [(0,.45),(.45,.55),(.55,.65),(.65,1.01)]:
+    group=[x for x in done if x.get('a') and low<=max(x['p'])<high]
+    if group:
+        out+=f'<p>{low:.0%} 至 {min(1,high):.0%} · 平均预测 {sum(max(x["p"]) for x in group)/len(group):.1%} · 实际 {stats(group)}</p>'
+if not any(g.get('a') for g in done):out+='<p>等待首场结算</p>'
+out+='</details>'
 out+='<nav><select id="mode" aria-label="视图"><option>全部赛程</option><option>赛前精选</option><option>赛后复盘</option></select>'
 for k,options in [('league',['全部联赛',*leagues.values()]),('day',['全部日期',*sorted(set(fmt(parse(g['date']))[:10] for g in games))])]:
     out+=f'<select id="{k}" aria-label="{options[0]}">'+''.join('<option>'+v+'</option>' for v in options)+'</select>'
 out+='</nav><p id="count"></p><main>'+''.join(map(card,games))+'</main><main hidden style="display:none">'+''.join(map(card,done))+'</main>'
-out+="""<footer>数据来自 ESPN 公开赛程，常规时间胜平负。根据近125天内最近12场可用比赛加权估算攻防，泊松模型计算比分；不同赛事权重下调。精选为最高概率至少65%，并非实测命中率。展示 B 版。赛前36小时内核对 ESPN 近72小时消息、首发、伤停及三项赔率。仅上场首发的明确缺阵按位置计一次；首发变动、短休及极端天气按实验规则修正进球均值，每队合计上限 ±12%。可用时混合10%去水市场概率。未核实战意、传闻不计。<a href="https://open-meteo.com/">天气 Open-Meteo</a>。独立版从上线起单独统计。刷新仅加载最新发布版本。</footer>
+out+="""<footer>数据来自 ESPN 公开赛程，常规时间胜平负。根据近125天内最近12场可用比赛加权估算攻防，泊松模型计算比分；不同赛事权重下调。精选为最高概率至少65%，并非实测命中率。展示 B 版。赛前36小时内核对 ESPN 和 Google 新闻聚合的 近72小时消息、首发、伤停及三项赔率。只采纳白名单媒体标题中明确指向本场的缺阵消息。仅上场首发的明确缺阵按位置计一次；首发变动、短休及极端天气按实验规则修正进球均值，每队合计上限 ±12%。可用时混合10%去水市场概率。未核实战意、传闻不计。<a href="https://open-meteo.com/">天气 Open-Meteo</a>。独立版从上线起单独统计。刷新仅加载最新发布版本。</footer>
 <script>
 const [mode,league,day]=document.querySelectorAll('select');
 function filter(){
