@@ -42,7 +42,7 @@ def schedule(code):
             h,a=sorted(c['competitors'],key=lambda r:r['homeAway']!='home')
             st=e['status']['type']
             if st['name'] not in ('STATUS_FULL_TIME','STATUS_SCHEDULED','STATUS_FINAL','STATUS_IN_PROGRESS'):continue
-            rows.append(dict(id=e['id'],date=e['date'],code=code,home=h['team']['displayName'],away=a['team']['displayName'],teams=[h['id'],a['id']],goals=[int(h['score']),int(a['score'])] if st['completed'] else None,pre=st['state']=='pre'))
+            rows.append(dict(city=(((c.get('venue') or {}).get('address') or {}).get('city')),odds=prices(c.get('odds')),id=e['id'],date=e['date'],code=code,home=h['team']['displayName'],away=a['team']['displayName'],teams=[h['id'],a['id']],goals=[int(h['score']),int(a['score'])] if st['completed'] else None,pre=st['state']=='pre'))
         for r in rows:
             day=r['date'][:10].replace('-','')
             key=code+day
@@ -77,21 +77,158 @@ def model(history,game):
     assert abs(sum(probs)-1)<1e-6
     h2h=[fmt(parse(r['date']))[:10]+' '+r['home']+' %d:%d '%tuple(r['goals'])+r['away'] for r in history if set(r['teams'])==set(game['teams'])][-4:]
     return dict(p=probs,mu=mu,form=form,h2h=h2h,top=grid[:3],pick=probs.index(max(probs)),chosen=max(probs)>=.65)
-def info(g):
-    try:
-        o=get(g['code']+'/summary?event='+g['id'])
-        def name(r):return (r.get('athlete') or r).get('displayName','')
-        news=[]
-        for n in [o.get('article') or {}]+(o.get('news') or {}).get('articles',[]):
-            title=n.get('headline','')
-            if any(t.lower() in title.lower() for t in [g['home'],g['away']]):news.append(title)
-        inj=[x.get('team',{}).get('displayName','')+' '+name(r)+' '+str(r.get('status','')) for x in o.get('injuries',[]) for r in x.get('injuries',[]) if name(r)]
-        xi=[]
-        for x in o.get('rosters',[]):
-            names=[name(r) for r in x.get('roster',[]) if r.get('starter') and name(r)]
-            if len(names)==11:xi.append(x['team']['displayName']+'：'+', '.join(names))
-        g.update(infoChecked=True,news=news[:3],inj=inj,xi=xi)
-    except Exception as e:print('summary',g['id'],str(e))
+
+import re,unicodedata
+from urllib.parse import urlencode
+def dist(mu,market=None):
+    q=[[math.exp(-m)*m**j/math.factorial(j) for j in range(24)] for m in mu]
+    grid=[(x*y,a,b,0 if a>b else 1 if a==b else 2) for a,x in enumerate(q[0]) for b,y in enumerate(q[1])]
+    mass=[sum(p for p,a,b,k in grid if k==i) for i in range(3)]
+    weights=[.9+.1*market[i]/v if market else 1 for i,v in enumerate(mass)]
+    z=sum(a*b for a,b in zip(mass,weights))
+    probs=[a*b/z for a,b in zip(mass,weights)]
+    top=sorted([(p*weights[k]/z,a,b) for p,a,b,k in grid],reverse=True)[:3]
+    assert abs(sum(probs)-1)<1e-8 and min(probs)>0
+    return dict(mu=mu,p=probs,pick=probs.index(max(probs)),top=top,chosen=max(probs)>=.65)
+def rest(g,hist,changes,notes):
+    prev=[]
+    for i,team in enumerate(g['teams']):
+        last=next((x for x in reversed(hist) if team in x['teams'] and x['date']<g['date']),None)
+        prev.append(last)
+        if not last:continue
+        hours=(parse(g['date'])-parse(last['date'])).total_seconds()/3600
+        side='主队' if i==0 else '客队'
+        notes.append(side+'距上场已完赛的'+leagues[last['code']]+f'开球 {hours:.0f} 小时')
+        if 0<hours<=84:
+            changes.append((i,-.045 if hours<=72 else -.02,side+'赛程密集'))
+    return prev
+def norm(s):
+    return ' '.join(re.sub('[^a-z0-9]+',' ',unicodedata.normalize('NFKD',s.lower()).encode('ascii','ignore').decode()).split())
+def starting(o,team):
+    for x in o.get('rosters') or []:
+        if str(x.get('team',{}).get('id'))!=str(team):continue
+        result={}
+        for r in x.get('roster') or []:
+            if r.get('starter') is not True:continue
+            a=r.get('athlete') or r
+            if a.get('displayName'):result[a['displayName']]=(r.get('position') or a.get('position') or {}).get('abbreviation','')
+        if len(result)==11:return result
+    return {}
+def prices(odds):
+    for item in odds or []:
+        try:
+            values=[float(item[k]['moneyLine']) for k in ('homeTeamOdds','drawOdds','awayTeamOdds')]
+            if not all(100<=abs(v)<=100000 for v in values):continue
+            p=[100/(v+100) if v>0 else -v/(100-v) for v in values]
+            if .98<=sum(p)<=1.24:return dict(source=str((item.get('provider') or {}).get('name','ESPN')),p=[v/sum(p) for v in p],line=values)
+        except (ValueError,KeyError,TypeError):continue
+def headline_out(title,player,opponent):
+    s=norm(title)
+    if '?' in title or re.search(r'\b(may|could|might|not|unlikely|doubt|expected|reportedly|possible|likely|rumour|rumor|returns|back|boost|denies)\b',s):return False
+    who,vs=norm(player),norm(opponent)
+    if not who or not vs:return False
+    return bool(re.search(r'\b'+re.escape(who)+r' (?:is |has been )?(?:ruled out (?:of |for |against )?|will miss |to miss |suspended for |out (?:against |for ))(?:the |vs |v |against ){0,3}'+re.escape(vs)+r'\b',s))
+def read_extra(url):
+    import gzip
+    with net.urlopen(url,timeout=6) as f:b=f.read()
+    return json.loads(gzip.decompress(b) if b[:2]==b'\x1f\x8b' else b)
+def weather(g,city,changes):
+    if not city:return
+    geo=read_extra('https://geocoding-api.open-meteo.com/v1/search?'+urlencode(dict(name=city,count=10,language='en')))
+    country={'eng.1':['GB'],'eng.2':['GB'],'esp.1':['ES'],'fra.1':['FR','MC'],'ger.1':['DE'],'ita.1':['IT']}.get(g['code'],[])
+    cities=[x for x in geo.get('results',[]) if x['country_code'] in country and norm(x['name'])==norm(city)]
+    if len(cities)!=1:return
+    x=cities[0]
+    hour=(parse(g['date'])+dt.timedelta(minutes=30)).astimezone(dt.timezone.utc).strftime('%Y-%m-%dT%H:00')
+    o=read_extra('https://api.open-meteo.com/v1/forecast?'+urlencode(dict(latitude=x['latitude'],longitude=x['longitude'],hourly='temperature_2m,precipitation,wind_speed_10m',forecast_days=3)))['hourly']
+    idx=o['time'].index(hour)
+    t,r,w=[o[k][idx] for k in ['temperature_2m','precipitation','wind_speed_10m']]
+    g['weather']=f'{city} · {t}°C · 降水 {r} mm · 风速 {w} km/h'
+    if r>=5 or w>=35 or t>=35 or t<=-8:
+        for i in (0,1):changes.append((i,-.03,'极端天气'))
+
+def intel(g,prev,changes):
+    def request(label,fn,default):
+        try:return fn()
+        except Exception as e:
+            print(g['id'],label,str(e)[:80])
+            g['issues'].append(label);return default
+    def summary(x):return get(x['code']+'/summary?event='+x['id'])
+    o=request('比赛详情',lambda:summary(g),{})
+    odds=prices(o.get('pickcenter')) or g.get('odds')
+    if odds:g['odds']=odds
+    city=g.get('city') or (((o.get('gameInfo') or {}).get('venue') or {}).get('address') or {}).get('city')
+    if city:request('天气',lambda:weather(g,city,changes),None)
+    articles=[o.get('article') or {}]+((o.get('news') or {}).get('articles') or [])
+    articles+=reports.get(g['code'],[])
+    if g['code'] in news_errors:g['issues'].append('联赛新闻')
+    headlines={}
+    for n in articles:
+        title=n.get('headline') or ''
+        try:published=parse(n.get('published') or n.get('lastModified'))
+        except Exception:continue
+        if not 0<=(now-published).total_seconds()<=72*3600:continue
+        if not any(' '+norm(t)+' ' in ' '+norm(title)+' ' for t in (g['home'],g['away'])):continue
+        headlines[norm(title)]=(title,fmt(published))
+    g['news']=[stamp+' '+t for t,stamp in headlines.values()][:6]
+    for i,team in enumerate(g['teams']):
+        side=['主队','客队'][i]
+        current=starting(o,team)
+        if current:g['xi'].append(side+'：'+', '.join(current))
+        last=prev[i]
+        if not last:continue
+        baseline=starting(request(side+'上场阵容',lambda:summary(last),{}),team)
+        if not baseline:continue
+        absent={}
+        for x in o.get('injuries') or []:
+            if str((x.get('team') or {}).get('id'))!=str(team):continue
+            for r in x.get('injuries') or []:
+                player=(r.get('athlete') or r).get('displayName')
+                status=str(r.get('status',''))
+                if not player:continue
+                g['inj'].append(side+' '+player+' '+status)
+                if norm(status) in ('out','suspended','ruled out'):absent[norm(player)]='伤停名单'
+        if current:
+            swaps=len(set(map(norm,baseline))-set(map(norm,current)))
+            g['notes'].append(side+f'首发变动 {swaps} 人')
+            if swaps>=5:changes.append((i,-.025,side+'大幅轮换'))
+        for player,pos in baseline.items():
+            if norm(player) in map(norm,current):continue
+            source=absent.get(norm(player))
+            opponent=[g['away'],g['home']][i]
+            for title,stamp in headlines.values():
+                if headline_out(title,player,opponent):
+                    source='明确报道'
+                    evidence=stamp+' '+title
+                    if evidence not in g['news']:g['news'].append(evidence)
+                    g['press']=True;break
+            if not source:continue
+            g['injury']=True
+            defense=pos.upper().startswith(('G','D','CB','LB','RB'))
+            changes.append((1-i if defense else i,.04 if defense else -.04,side+' '+player+' 缺阵 · '+source))
+def compute(g):
+    changes=[]
+    g.update(notes=[],issues=[],news=[],inj=[],xi=[],injury=False,press=False)
+    prev=rest(g,history,changes,g['notes'])
+    if g['near']:
+        try:intel(g,prev,changes)
+        except Exception as e:g['issues'].append('部分情报解析');print(g['id'],str(e)[:100])
+    if 'p' not in g:return
+    market=g.get('odds')
+    if market:
+        if g.get('first',{}).get('source')!=market['source']:g['first']=market
+        g['notes'].append('同源三项去水概率占 10%')
+    delta=[max(-.12,min(.12,sum(v for team,v,label in changes if team==i))) for i in (0,1)]
+    g['reasons']=[label+' · '+['主','客'][team]+f'队进球均值 {v:+.1%}' for team,v,label in changes]
+    g['a']={k:g[k] for k in ('mu','p','pick','top','chosen')}
+    if any(delta) or market:g.update(dist([m*(1+d) for m,d in zip(g['mu'],delta)],market and market['p']))
+    g['changed']=max(abs(a-b) for a,b in zip(g['a']['p'],g['p']))>1e-7
+    g['at']=dt.datetime.now(BJ).isoformat()
+    g['version']=2
+reports={};news_errors=set()
+def news_feed(code):
+    try:reports[code]=get(code+'/news?limit=60').get('articles') or []
+    except Exception:news_errors.add(code)
 with cf.ThreadPoolExecutor(4) as pool:
     data=dict(zip(leagues,pool.map(schedule,leagues)))
 if not any(data.values()):raise RuntimeError('No fixtures returned')
@@ -106,16 +243,24 @@ for r in rows:
     delta=(parse(r['date'])-now).total_seconds()/60
     if not r['pre'] or not 0<delta<=10080:continue
     old=book.get(r['id'])
+    if old and (old['date']!=r['date'] or old['teams']!=r['teams'] or old['goals']):old=None
     phase=next((str(m) for m in [15,60,180] if delta<=m),now.strftime('%Y%m%d')+('pm' if now.hour>=15 else 'am' if now.hour>=9 else 'early'))
-    if old and old['date']==r['date'] and old['phase']==phase and (delta>2160 or old.get('infoChecked')) and old['teams']==r['teams']:
+    if old and old.get('version')==2 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
         games.append(old);continue
-    r.update(model(history,r),phase=phase,at=dt.datetime.now(BJ).isoformat())
-    if 'p' in r and parse(r['at'])<parse(r['date']):book[r['id']]=r
-    elif parse(r['at'])>=parse(r['date']):continue
-    elif old and old['date']==r['date'] and old['teams']==r['teams']:r=old
-    games.append(r)
-    if delta<=2160:refresh.append(r)
-with cf.ThreadPoolExecutor(4) as pool:list(pool.map(info,refresh))
+    r.update(model(history,r),phase=phase,near=delta<=2160)
+    if old and 'first' in old:r['first']=old['first']
+    if old and ('p' not in r or r['code'] in missing):
+        games.append(old);continue
+    refresh.append(r)
+with cf.ThreadPoolExecutor(4) as pool:
+    list(pool.map(news_feed,{g['code'] for g in refresh if g['near']}))
+    list(pool.map(compute,refresh))
+for g in refresh:
+    if parse(g['date'])<=dt.datetime.now(BJ):continue
+    if 'p' in g:book[g['id']]=g
+    games.append(g)
+games.sort(key=lambda r:r['date'])
+print('B updates',len(refresh),'changed',sum(bool(g.get('changed')) for g in games),'injuries',sum(bool(g.get('injury')) for g in games),'news',sum(bool(g.get('press')) for g in games))
 done=sorted([r for r in book.values() if r['goals']],key=lambda r:r['date'],reverse=True)
 print('Matches',len(games),'predictions',sum('p' in r for r in games),'settled',len(done))
 ledger.write_text(json.dumps(dict(games=book,history={k:v for k,v in cache.items() if k[-8:]>= (now-dt.timedelta(days=126)).strftime('%Y%m%d')}),ensure_ascii=False))
@@ -128,6 +273,35 @@ def stats(group):
     if not group:return '暂无样本'
     hits=sum(g['pick']==verdict(g) for g in group)
     return f'{hits}/{len(group)} · {hits/len(group):.1%}'
+def compare(group):
+    s=''
+    for label,key in [('全部配对',None),('概率调整','changed'),('伤停参与','injury'),('新闻参与','press')]:
+        pairs=[g for g in group if g.get('a') and (not key or g.get(key))]
+        n=len(pairs)
+        s+=f'<p><b>{label} · {n} 场</b>'
+        for tag in ['A','B'] if n else []:
+            hits=one=three=0;brier=0
+            for g in pairs:
+                m=g['a'] if tag=='A' else g
+                hits+=m['pick']==verdict(g)
+                brier+=sum((p-(i==verdict(g)))**2 for i,p in enumerate(m['p']))
+                exact=[list(x[1:]) for x in m['top']]
+                one+=exact[0]==g['goals'];three+=g['goals'] in exact
+            s+=f'<br>{tag}　胜平负 {hits}/{n} · Brier {brier/n:.4f} · 比分首选 {one}/{n} · 前三 {three}/{n}'
+        s+='</p>'
+    return s
+def replay():
+    pairs=[]
+    for j,g in enumerate(history):
+        if (now-parse(g['date'])).days>=30:continue
+        hist=[x for x in history[:j] if parse(g['date'])-dt.timedelta(days=125)<=parse(x['date'])<parse(g['date'])-dt.timedelta(hours=3)]
+        a=model(hist,g)
+        if not a:continue
+        changes=[];rest(g,hist,changes,[])
+        mu=a['mu'][:]
+        for i,v,_ in changes:mu[i]*=1+v
+        pairs.append(dict(goals=g['goals'],a=a,changed=bool(changes),**dist(mu)))
+    return compare(pairs).split('<p><b>伤停')[0]
 def card(g):
     t=fmt(parse(g['date']))
     league=leagues[g['code']]
@@ -140,11 +314,28 @@ def card(g):
         s+=f'<p>完场 {a}:{b} · '+('胜平负命中' if verdict(g)==g['pick'] else '胜平负未中')+' · '+('比分前三命中' if [a,b] in [list(x[1:]) for x in g['top']] else '比分前三未中')+'</p>'
     s+='<div>'+''.join(f'<span class="c{int(i==g["pick"])}">{label} {p:.1%}</span>' for i,(label,p) in enumerate(zip(['主胜','平局','客胜'],g['p'])))+'</div>'
     s+='<small>比分预测 · 主队在前</small><div>'+''.join(f'<b>{a}:{b} <small>{p:.1%}</small></b>' for p,a,b in g['top'])+'</div>'
+    if g.get('a'):
+        a=g['a']
+        s+='<small>'+('B 情报修正 · ' if g['changed'] else 'B 与基础版一致 · ')+('已进入临场监测' if g['near'] else '赛前36小时内补查消息')+'</small>'
+        if g['issues']:s+='<p>未读取：'+esc('、'.join(g['issues']))+'</p>'
+        if g['reasons'] or g.get('odds'):
+            s+='<p>'+esc('；'.join(g['reasons']+(['市场三项概率'] if g.get('odds') else [])))+'</p>'
+        s+='<details><summary>比较 A 基础版与 B 情报版</summary>'
+        for label,x in [('主胜',0),('平局',1),('客胜',2)]:
+            s+=f"<p>{label}　{a['p'][x]:.1%} → {g['p'][x]:.1%}　{100*(g['p'][x]-a['p'][x]):+.2f} 个百分点</p>"
+        s+='<p>A 比分：'+' · '.join(f'{h}:{v} {p:.1%}' for p,h,v in a['top'])+'</p>'
+        s+='<p>'+'<br>'.join(map(esc,g['notes']))+'</p>'
+        if g.get('odds'):
+            for label,o in [('首次采集',g['first']),('本次采集',g['odds'])]:
+                s+='<p>'+label+' '+esc(o['source'])+' · 美式主 / 平 / 客 '+esc(' / '.join(map(str,o['line'])))+'</p>'
+        s+='<p>天气：'+esc(g.get('weather','暂无可核实预报'))+'</p></details>'
+    else:s+='<small>旧版记录，不计入配对</small>'
     s+='<details><summary>近况、交锋与赛前消息</summary>'
     for team,f,m in zip([g['home'],g['away']],g['form'],g['mu']):s+=f'<p>{esc(team)} · {f} · 预计进球 {m:.2f}</p>'
     s+='<small>近况从左到右由近到远</small>'
     for k,label in [('h2h','近期交锋'),('news','相关新闻'),('inj','伤停'),('xi','首发')]:
         s+='<p>'+label+'：'+('<br>'.join(map(esc,g.get(k,[]))) or '暂无可核实记录')+'</p>'
+    if str(g['id']).isdigit():s+=f'<p><a href="https://www.espn.com/soccer/match/_/gameId/{g["id"]}">ESPN 比赛资料 ↗</a></p>'
     import urllib.parse as u
     for team in (g['home'],g['away']):
         s+=f'<a href="https://www.baidu.com/s?wd={u.quote(names.get(team,team)+" 足球 伤停 最新消息")}">{esc(team)} 新闻搜索 ↗</a> '
@@ -152,7 +343,7 @@ def card(g):
 out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛前 · 七日足球预测</title>
 <style>
 *{box-sizing:border-box}body{margin:auto;max-width:990px;background:#f2f5f4;color:#112d30;font:15px/1.6 system-ui;padding:18px}header{background:#103539;color:#fff;padding:22px;border-radius:18px}h1,h2{margin:6px 0}h2{font-size:18px}i,small{opacity:.75}header small{color:#a9ffe1}button,select{border:1px solid #d4dede;border-radius:10px;background:white;color:#174743;padding:10px;font:inherit;cursor:pointer}button{float:right}nav{display:flex;gap:6px;flex-wrap:wrap;margin:15px 0}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:13px;align-items:start}article{background:white;padding:17px;border-radius:16px;overflow-wrap:anywhere;border:1px solid #dce5e3}div{display:flex;justify-content:space-between;gap:4px;margin:9px 0}span{background:#f2f5f4;padding:8px 1px;text-align:center;flex:1;border-radius:8px;font-size:clamp(12px,3.6vw,15px)}.c1{color:white;background:#00775d}summary,a,em{color:#00775d;cursor:pointer}details{border-top:1px solid #eee;margin:12px 0;padding-top:9px}em{float:right}footer{margin:22px 0}
-</style><header><button onclick="location.reload()">刷新</button><small>MATCHDAY　 /　北京时间</small><h1>七日足球预测</h1>"""
+</style><header><button onclick="location.reload()">刷新</button><small>MATCHDAY　 /　北京时间</small><h1>七日足球预测</h1><small>情报版 B　/　与基础版 A 同步对照</small><br>"""
 out+=fmt(now)+f' 同步 · {len(games)} 场赛程 · {len(done)} 场已结算</header>'
 bad=[leagues[c] for c,v in data.items() if v is None or c in missing]
 if bad:out+='<p>部分赛程读取失败：'+'、'.join(bad)+'</p>'
@@ -160,11 +351,13 @@ out+='<p>胜平负命中 '+stats(done)+'　近七日精选 '+stats([g for g in d
 if done:
     exact=[next((i for i,x in enumerate(g['top']) if list(x[1:])==g['goals']),3) for g in done]
     out+=f'<p>首选比分命中 {exact.count(0)}/{len(done)}　前三比分命中 {sum(v<3 for v in exact)}/{len(done)}</p>'
+out+='<details><summary>双模型实测 · 命中率与 Brier</summary><p>只统计开赛前同时保存的 A、B 两版。三项概率平方误差之和取平均，越低越好。样本少时不判断优劣。</p>'+compare(done)+'</details>'
+out+='<details><summary>近30天历史回测 · 仅赛程负荷</summary><p>按开球顺序模拟，仅采用至少提前3小时开球的已完赛数据，受125天数据窗口限制。无历史新闻、天气和赔率快照，不等同于线上实测。</p>'+replay()+'</details>'
 out+='<nav><select id="mode" aria-label="视图"><option>全部赛程</option><option>赛前精选</option><option>赛后复盘</option></select>'
 for k,options in [('league',['全部联赛',*leagues.values()]),('day',['全部日期',*sorted(set(fmt(parse(g['date']))[:10] for g in games))])]:
     out+=f'<select id="{k}" aria-label="{options[0]}">'+''.join('<option>'+v+'</option>' for v in options)+'</select>'
 out+='</nav><p id="count"></p><main>'+''.join(map(card,games))+'</main><main hidden style="display:none">'+''.join(map(card,done))+'</main>'
-out+="""<footer>数据来自 ESPN 公开赛程，常规时间胜平负。根据近125天内最近12场可用比赛加权估算攻防，泊松模型计算比分；不同赛事权重下调。精选为最高概率至少65%，并非实测命中率。赛前36小时内尝试读取消息，新闻及阵容仅供核对，未修正概率。独立版从上线起单独统计。刷新仅加载最新发布版本。</footer>
+out+="""<footer>数据来自 ESPN 公开赛程，常规时间胜平负。根据近125天内最近12场可用比赛加权估算攻防，泊松模型计算比分；不同赛事权重下调。精选为最高概率至少65%，并非实测命中率。展示 B 版。赛前36小时内核对 ESPN 近72小时消息、首发、伤停及三项赔率。仅上场首发的明确缺阵按位置计一次；首发变动、短休及极端天气按实验规则修正进球均值，每队合计上限 ±12%。可用时混合10%去水市场概率。未核实战意、传闻不计。<a href="https://open-meteo.com/">天气 Open-Meteo</a>。独立版从上线起单独统计。刷新仅加载最新发布版本。</footer>
 <script>
 const [mode,league,day]=document.querySelectorAll('select');
 function filter(){
