@@ -87,10 +87,17 @@ def model(history,game):
     probs=[sum(p for p,a,b in grid if (0 if a>b else 1 if a==b else 2)==k) for k in range(3)]
     assert abs(sum(probs)-1)<1e-6
     h2h=[fmt(parse(r['date']))[:10]+' '+r['home']+' %d:%d '%tuple(r['goals'])+r['away'] for r in history if set(r['teams'])==set(game['teams'])][-4:]
-    return dict(p=probs,mu=mu,form=form,h2h=h2h,top=grid[:3],pick=probs.index(max(probs)),chosen=max(probs)>=.65)
+    return dict(p=probs,mu=mu,league_avg=means,form=form,h2h=h2h,top=grid[:3],pick=probs.index(max(probs)),chosen=max(probs)>=.65)
 
 import re,unicodedata
 from urllib.parse import urlencode
+# Poisson regression fitted on 7,993 five-league matches, 2020/21–2024/25.
+def score_mu(mu,avg,market):
+    coefs=((-0.02924,0.11436,0.18172,0.2405,-0.03978,0.29045,-0.09249),
+           (-0.13575,0.09789,0.08189,0.20393,0.08919,-0.28975,-0.19977))
+    features=[1,*map(math.log,mu),*map(math.log,avg),math.log(market[0]/market[2]),math.log(market[1])]
+    return [max(.25,min(4,math.exp(sum(x*y for x,y in zip(row,features))))) for row in coefs]
+
 def dist(mu,market=None,weight=.10):
     q=[[math.exp(-m)*m**j/math.factorial(j) for j in range(24)] for m in mu]
     grid=[(x*y,a,b,0 if a>b else 1 if a==b else 2) for a,x in enumerate(q[0]) for b,y in enumerate(q[1])]
@@ -98,9 +105,11 @@ def dist(mu,market=None,weight=.10):
     weights=[1-weight+weight*market[i]/v if market else 1 for i,v in enumerate(mass)]
     z=sum(a*b for a,b in zip(mass,weights))
     probs=[a*b/z for a,b in zip(mass,weights)]
-    top=sorted([(p*weights[k]/z,a,b) for p,a,b,k in grid],reverse=True)[:3]
+    ranked=sorted([(p*weights[k]/z,a,b) for p,a,b,k in grid],reverse=True)
+    top=ranked[:3]
+    bold=next((r for r in ranked[3:] if max(r[1:])>=3 and r[0]>=.02),None)
     assert abs(sum(probs)-1)<1e-8 and min(probs)>0
-    return dict(mu=mu,p=probs,pick=probs.index(max(probs)),top=top,chosen=max(probs)>=.65)
+    return dict(bold=bold,mu=mu,p=probs,pick=probs.index(max(probs)),top=top,chosen=max(probs)>=.65)
 def rest(g,hist,changes,notes):
     prev=[]
     for i,team in enumerate(g['teams']):
@@ -278,11 +287,15 @@ def compute(g):
     delta=[max(-.12,min(.12,sum(v for team,v,label in changes if team==i))) for i in (0,1)]
     g['reasons']=[label+' · '+['主','客'][team]+f'队进球均值 {v:+.1%}' for team,v,label in changes]
     g['a']={k:g[k] for k in ('mu','p','pick','top','chosen')}
-    if any(delta) or market:g.update(dist([m*(1+d) for m,d in zip(g['mu'],delta)],market and market['p'],weight))
+    mu=g['mu']
+    if market and weight==.50:
+        mu=score_mu(mu,g['league_avg'],market['p'])
+        g['notes'].append('比分模型 · 联赛进球水平、近期攻防与市场强弱联合估计')
+    g.update(dist([m*(1+d) for m,d in zip(mu,delta)],market and market['p'],weight))
     calibrate(g,done)
     g['changed']=max(abs(a-b) for a,b in zip(g['a']['p'],g['p']))>1e-7
     g['at']=dt.datetime.now(BJ).isoformat()
-    g['version']=5
+    g['version']=6
 reports={};news_errors=set()
 def news_feed(code):
     try:reports[code]=get(code+'/news?limit=60').get('articles') or []
@@ -305,13 +318,13 @@ for g in done:
     if parse(g['date'])>=now-dt.timedelta(days=125):known.setdefault(g['id'],g)
 history=sorted(known.values(),key=lambda r:parse(r['date']))
 def snapshot(g):
-    return {k:g[k] for k in ('at','p','pick','top','chosen','date','teams')}
+    return {k:g.get(k) for k in ('at','p','pick','top','chosen','date','teams','bold')}
 def remember(g):
     old=book.get(g['id'])
     if old and old.get('goals') is not None:return
     if old and old['teams']==g['teams'] and parse(old['at'])<parse(old['date']):
         g['versions']=list(old.get('versions',[]))
-        if old['at']!=g['at'] and any(old[k]!=g[k] for k in ('date','pick','p','top','chosen')):
+        if old['at']!=g['at'] and any(old.get(k)!=g.get(k) for k in ('date','pick','p','top','chosen','bold')):
             g['versions'].append(snapshot(old))
     book[g['id']]=g
 games=[];refresh=[]
@@ -321,7 +334,7 @@ for r in rows:
     old=book.get(r['id'])
     if old and (old['date']!=r['date'] or old['teams']!=r['teams'] or old['goals']):old=None
     phase=next((str(m) for m in [15,60,180] if delta<=m),now.strftime('%Y%m%d')+('pm' if now.hour>=15 else 'am' if now.hour>=9 else 'early'))
-    if old and old.get('version')==5 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
+    if old and old.get('version')==6 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
         games.append(old);continue
     r.update(model(history,r),phase=phase,near=delta<=2160)
     if old and 'first' in old:r['first']=old['first']
@@ -425,6 +438,11 @@ def replay():
         for i,v,_ in changes:mu[i]*=1+v
         pairs.append(dict(goals=g['goals'],a=a,changed=bool(changes),**dist(mu)))
     return compare(pairs).split('<p><b>伤停')[0]
+def bold_line(g):
+    if not g.get('bold'):return ''
+    p,a,b=g['bold']
+    result=(' · 命中' if [a,b]==g['goals'] else ' · 未中') if g.get('goals') else ''
+    return f'<p class="boldscore">大胆比分　<strong>{a}:{b}</strong>　{p:.1%}{result}</p>'
 def card(g):
     t=fmt(parse(g['date']))
     league=leagues[g['code']]
@@ -437,6 +455,7 @@ def card(g):
         s+=f'<p>完场 {a}:{b} · '+('胜平负命中' if verdict(g)==g['pick'] else '胜平负未中')+' · '+('比分前三命中' if [a,b] in [list(x[1:]) for x in g['top']] else '比分前三未中')+'</p>'
     s+='<div>'+''.join(f'<span class="c{int(i==g["pick"])}">{label} {p:.1%}</span>' for i,(label,p) in enumerate(zip(['主胜','平局','客胜'],g['p'])))+'</div>'
     s+='<small>预测比分</small><div>'+''.join(f'<b>{a}:{b} <small>{p:.1%}</small></b>' for p,a,b in g['top'])+'</div>'
+    s+=bold_line(g)
     if g.get('a'):
         a=g['a']
         s+=news_html(g)
@@ -468,6 +487,7 @@ out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewp
 <style>
 *{box-sizing:border-box}body{margin:auto;max-width:990px;background:#f2f5f4;color:#112d30;font:15px/1.6 system-ui;padding:18px}header{background:#103539;color:#fff;padding:22px;border-radius:18px}h1,h2{margin:6px 0}h2{font-size:18px}i,small{opacity:.75}header small{color:#a9ffe1}button,select{border:1px solid #d4dede;border-radius:10px;background:white;color:#174743;padding:10px;font:inherit;cursor:pointer}button{float:right}nav{display:flex;gap:6px;flex-wrap:wrap;margin:15px 0}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:13px;align-items:start}article{background:white;padding:17px;border-radius:16px;overflow-wrap:anywhere;border:1px solid #dce5e3}div{display:flex;justify-content:space-between;gap:4px;margin:9px 0}span{background:#f2f5f4;padding:8px 1px;text-align:center;flex:1;border-radius:8px;font-size:clamp(12px,3.6vw,15px)}.c1{color:white;background:#00775d}summary,a,em{color:#00775d;cursor:pointer}details{border-top:1px solid #eee;margin:12px 0;padding-top:9px}em{float:right}footer{margin:22px 0}
 header{padding:16px 20px}h1{font-size:23px}i{font:12px system-ui;color:#647977}details{margin:0;padding:9px 0}article{padding:15px 17px 6px}summary{font-size:14px;font-weight:600}em{font-style:normal;font-size:12px;background:#e0f6ec;padding:1px 8px;border-radius:6px}em:empty{display:none}.story,.search{display:block;text-decoration:none;padding:10px 0}.story{border-bottom:1px solid #edf2ef;color:#173d3b}.story small{display:block;color:#526e68}.search{font-size:13px}#count{font-size:13px;color:#56706d;margin:6px 0 10px}nav{margin:6px 0}select{flex:1;min-width:0;font-size:14px;padding:9px 4px}body>details{border:0}footer{font-size:13px}@media(max-width:500px){body{padding:10px}header{padding:13px}h2{font-size:17px}}
+.boldscore{color:#83440c;background:#fff4e3;padding:5px 10px;border-radius:8px;font-size:14px}.boldscore strong{color:inherit}
 @media(max-width:390px){header h1{font-size:18px}header button{padding:7px}header a{font-size:14px}}</style><header><button onclick="location.reload()">刷新</button><a style="float:right;color:white;padding:10px 12px" href="history.html">历史预测</a><h1>七日足球预测</h1><small>北京时间 · """
 out+=fmt(now)[5:]+' 更新</small></header>'
 bad=[leagues[c] for c,v in data.items() if v is None or c in missing]
@@ -477,6 +497,10 @@ out+='<p>胜平负命中 '+stats(done)+'　近七日精选 '+stats([g for g in d
 if done:
     exact=[next((i for i,x in enumerate(g['top']) if list(x[1:])==g['goals']),3) for g in done]
     out+=f'<p>首选比分命中 {exact.count(0)}/{len(done)}　前三比分命中 {sum(v<3 for v in exact)}/{len(done)}</p>'
+    extras=[g for g in done if g.get('bold')]
+    if extras:
+        hits=sum(list(g['bold'][1:])==g['goals'] for g in extras)
+        out+=f'<p>大胆比分单独命中 {hits}/{len(extras)} · 不计入前三</p>'
 out+='<details><summary>双模型实测 · 命中率与 Brier</summary><p>只统计开赛前同时保存的 A、B 两版。三项概率平方误差之和取平均，越低越好。样本少时不判断优劣。</p>'+compare(done)+'</details>'
 out+='<details><summary>近30天历史回测 · 仅赛程负荷</summary><p>按开球顺序模拟，仅采用至少提前3小时开球的已完赛数据，受125天数据窗口限制。无历史新闻、天气和赔率快照，不等同于线上实测。</p>'+replay()+'</details>'
 out+='<details><summary>预测概率校准 · 线上记录</summary><p>比较每档最高概率与实际命中率。同赛事累计满30场双模型实测后，按最近最多100场的预测偏差校准新预测，单项最多调整2个百分点。</p>'
@@ -490,7 +514,7 @@ out+='</details><nav><select id="mode" aria-label="视图"><option>全部赛程<
 for k,options in [('league',['全部联赛',*leagues.values()]),('day',['全部日期',*sorted(set(fmt(parse(g['date']))[:10] for g in games))])]:
     out+=f'<select id="{k}" aria-label="{options[0]}">'+''.join('<option>'+v+'</option>' for v in options)+'</select>'
 out+='</nav><p id="count"></p><main>'+''.join(map(card,games))+'</main><main hidden style="display:none">'+''.join(map(card,done))+'</main>'
-out+="""<footer><details><summary>数据来源与计算方法</summary>数据来自 ESPN 公开赛程，常规时间胜平负。已完赛的存档比分与赛程数据按场次去重，计入近期战绩。根据近125天内最近12场可用比赛加权估算攻防，泊松模型计算比分；不同赛事权重下调。精选为最高概率至少65%，并非实测命中率。展示 B 版。赛前36小时内核对 ESPN 和 Google 新闻聚合的 近72小时消息、首发、伤停及三项赔率。只采纳白名单媒体标题中明确指向本场的缺阵消息。仅上场首发的明确缺阵按位置计一次；首发变动、短休及极端天气按实验规则修正进球均值，每队合计上限 ±12%。可用时混合去水市场概率（五大联赛试用50%，其他赛事10%）。中文报道仅供阅读，未直接计权。未核实战意、传闻不计。<a href="https://open-meteo.com/">天气 Open-Meteo</a>。独立版从上线起单独统计。刷新仅加载最新发布版本。</details></footer>
+out+="""<footer><details><summary>数据来源与计算方法</summary>数据来自 ESPN 公开赛程，常规时间胜平负。已完赛的存档比分与赛程数据按场次去重，计入近期战绩。根据近125天内最近12场可用比赛加权估算攻防，泊松模型计算比分。五大联赛有三项赔率时，使用 Football-Data.co.uk 2020/21 至 2024/25 赛季数据拟合的进球模型，胜平负也会随之变化。大胆比分取前三之外概率最高且单队至少进3球的比分，概率低于2%时不显示，单独统计。不同赛事权重下调。精选为最高概率至少65%，并非实测命中率。展示 B 版。赛前36小时内核对 ESPN 和 Google 新闻聚合的 近72小时消息、首发、伤停及三项赔率。只采纳白名单媒体标题中明确指向本场的缺阵消息。仅上场首发的明确缺阵按位置计一次；首发变动、短休及极端天气按实验规则修正进球均值，每队合计上限 ±12%。可用时混合去水市场概率（五大联赛试用50%，其他赛事10%）。中文报道仅供阅读，未直接计权。未核实战意、传闻不计。<a href="https://open-meteo.com/">天气 Open-Meteo</a>。独立版从上线起单独统计。刷新仅加载最新发布版本。</details></footer>
 <script>
 const [mode,league,day]=document.querySelectorAll('select');
 function filter(){
@@ -526,6 +550,7 @@ def render_archive():
         exact='首选比分命中' if g['goals']==scores[0] else '前三比分命中' if g['goals'] in scores else '比分未中'
         s+=f"<p><strong>实际 {labels[verdict(g)]} · {g['goals'][0]}:{g['goals'][1]}</strong>　{exact}</p>预测比分"
         s+='<div>'+''.join(f'<b>{a}:{b} <small>{n:.1%}</small></b>' for n,a,b in g['top'])+'</div>'
+        s+=bold_line(g)
         s+='<small>预测于 '+fmt(parse(g['at']))+'</small><details><summary>预测详情'+(f' · {len(prior)} 次变化' if prior else '')+'</summary><p>'+line(g)+'</p>'
         for v in reversed(prior):
             s+='<p>'+line(v)+('<br>原定开球 '+fmt(parse(v['date'])) if v['date']!=g['date'] else '')+'</p>'
