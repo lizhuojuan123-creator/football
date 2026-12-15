@@ -4,7 +4,7 @@ BJ=dt.timezone(dt.timedelta(hours=8))
 now=dt.datetime.now(BJ)
 fmt=lambda t:t.strftime('%Y-%m-%d %H:%M')
 parse=lambda t:dt.datetime.fromisoformat(t.replace('Z','+00:00')).astimezone(BJ)
-leagues=dict(zip('eng.1 esp.1 ger.1 ita.1 fra.1 eng.2 uefa.champions uefa.europa'.split(),'英超 西甲 德甲 意甲 法甲 英冠 欧冠 欧联'.split()))
+leagues=dict(zip('eng.1 esp.1 ger.1 ita.1 fra.1 eng.2 ger.2 uefa.champions uefa.europa'.split(),'英超 西甲 德甲 意甲 法甲 英冠 德乙 欧冠 欧联'.split()))
 base='https://site.api.espn.com/apis/site/v2/sports/soccer/'
 def get(url):
     import gzip
@@ -221,6 +221,8 @@ def headline_out(title,player,opponent):
     if '?' in title or re.search(r'\b(may|could|might|not|unlikely|doubt|expected|reportedly|possible|likely|rumour|rumor|returns|back|boost|denies)\b',s):return False
     who,vs=norm(player),norm(opponent)
     if not who or not vs:return False
+    if re.search(r'\b(nicht|vielleicht|fraglich|wohl|vermutlich|konnte|doch|angeblich)\b',s):return False
+    if re.search(r'\b'+re.escape(who)+r' (?:fehlt|ist gesperrt|fallt aus) gegen (?:den |die |das )?'+re.escape(vs)+r'\b',s):return True
     return bool(re.search(r'\b'+re.escape(who)+r' (?:is |has been )?(?:ruled out (?:of |for |against )?|will miss |to miss |suspended for |out (?:against |for ))(?:the |vs |v |against ){0,3}'+re.escape(vs)+r'\b',s))
 def read_extra(url):
     import gzip
@@ -229,7 +231,7 @@ def read_extra(url):
 def weather(g,city,changes):
     if not city:return
     geo=read_extra('https://geocoding-api.open-meteo.com/v1/search?'+urlencode(dict(name=city,count=10,language='en')))
-    country={'eng.1':['GB'],'eng.2':['GB'],'esp.1':['ES'],'fra.1':['FR','MC'],'ger.1':['DE'],'ita.1':['IT']}.get(g['code'],[])
+    country={'eng.1':['GB'],'eng.2':['GB'],'esp.1':['ES'],'fra.1':['FR','MC'],'ger.1':['DE'],'ger.2':['DE'],'ita.1':['IT']}.get(g['code'],[])
     cities=[x for x in geo.get('results',[]) if x['country_code'] in country and norm(x['name'])==norm(city)]
     if len(cities)!=1:return
     x=cities[0]
@@ -245,7 +247,11 @@ def bulletins(g):
     import xml.etree.ElementTree as ET
     import email.utils,gzip
     query='"'+g['home']+'" "'+g['away']+'" (injury OR lineup OR suspension OR preview OR team news) when:3d'
-    url='https://news.google.com/rss/search?'+urlencode(dict(q=query,hl='en-GB',gl='GB',ceid='GB:en'))
+    if g['code']=='ger.2':
+        query='"'+g['home']+'" "'+g['away']+'" (verletzt OR gesperrt OR fehlt OR Aufstellung OR Ausfall) when:3d'
+        region=dict(hl='de',gl='DE',ceid='DE:de')
+    else:region=dict(hl='en-GB',gl='GB',ceid='GB:en')
+    url='https://news.google.com/rss/search?'+urlencode(dict(q=query,**region))
     with net.urlopen(url,timeout=8) as f:raw=f.read(2000000)
     root=ET.fromstring(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
     news=[]
@@ -283,7 +289,7 @@ def intel(g,prev,changes):
         if not any(' '+norm(t)+' ' in ' '+norm(title)+' ' for t in (g['home'],g['away'])):continue
         source=n.get('source') or 'ESPN'
         if not isinstance(source,str):source='ESPN'
-        if norm(source) in ('espn','bbc','bbc sport','sky sports','reuters','the guardian','ap news','associated press','the athletic'):
+        if norm(source) in ('espn','bbc','bbc sport','sky sports','reuters','the guardian','ap news','associated press','the athletic','kicker','sportschau','sky sport deutschland','bundesliga'):
             g['trusted'].append(norm(title))
         link=n.get('url') or (((n.get('links') or {}).get('web') or {}).get('href'))
         if safe_article(link) and norm(title) not in headlines:g['links'].append((title,link,source+' · '+fmt(published)))
@@ -344,6 +350,37 @@ def calibrate(g,samples):
     g.update(dist(g['mu'],target,1.0))
     g['notes'].append(f'同赛事已结算预测 {n} 场 · 历史偏差校准最多 2 个百分点')
 
+
+# Test a small home/away split on earlier results of each second division.
+def venue(mu,g,hist):
+    result=list(mu)
+    for i,team in enumerate(g['teams']):
+        matches=[r for r in hist if r['code']==g['code'] and team in r['teams']][-20:]
+        local=[r for r in matches if r['teams'][i]==team]
+        if len(local)<4:continue
+        for j in (0,1):
+            avg=(sum(r['goals'][r['teams'].index(team)^j] for r in matches)+6)/(len(matches)+5)
+            specific=(sum(r['goals'][i^j] for r in local)+10*avg)/(len(local)+10)
+            result[i^j]*=min(1.07,max(.93,(specific/avg)**.35))
+    return [min(4,max(.25,v)) for v in result]
+
+def test_split(code):
+    rows=[r for r in history if r['code']==code]
+    loss=[0.,0.];hits=[0,0];n=0
+    for g in rows[-120:]:
+        cutoff=parse(g['date'])-dt.timedelta(hours=3)
+        hist=[r for r in rows if parse(r['date'])<cutoff]
+        m=model(hist,g)
+        if not m:continue
+        for i,mu in enumerate([m['mu'],venue(m['mu'],g,hist)]):
+            pred=dist(mu)
+            hits[i]+=pred['pick']==verdict(g)
+            loss[i]+=sum((p-int(k==verdict(g)))**2 for k,p in enumerate(pred['p']))
+        n+=1
+    use=n>=80 and loss[1]+.002*n<loss[0] and hits[1]>=hits[0]
+    print('Venue check',code,n,hits,loss,use)
+    return use,n,loss
+
 def compute(g):
     changes=[]
     g.update(notes=[],issues=[],news=[],inj=[],xi=[],injury=False,press=False)
@@ -362,6 +399,10 @@ def compute(g):
     g['reasons']=[label+' · '+['主','客'][team]+f'队进球均值 {v:+.1%}' for team,v,label in changes]
     g['a']={k:g[k] for k in ('mu','p','pick','top','chosen')}
     mu=g['mu']
+    if g['code'] in checks:
+        use,n,loss=checks[g['code']]
+        if use:mu=venue(mu,g,history)
+        g['notes'].append(('已采用' if use else '未采用')+f'主客场细分 · 历史检验 {n} 场'+(f' · Brier 基础 {loss[0]/n:.4f} / 细分 {loss[1]/n:.4f}' if n else ''))
     if market and weight==.50:
         mu=score_mu(mu,g['league_avg'],market['p'])
         g['notes'].append('比分模型 · 联赛进球水平、近期攻防与市场强弱联合估计')
@@ -369,7 +410,7 @@ def compute(g):
     calibrate(g,done)
     g['changed']=max(abs(a-b) for a,b in zip(g['a']['p'],g['p']))>1e-7
     g['at']=dt.datetime.now(BJ).isoformat()
-    g['version']=8
+    g['version']=9
 reports={};news_errors=set()
 def news_feed(code):
     try:reports[code]=get(code+'/news?limit=60').get('articles') or []
@@ -406,6 +447,7 @@ def remember(g):
         if old['at']!=g['at'] and any(old.get(k)!=g.get(k) for k in ('date','pick','p','top','chosen','bold','totals','periods')):
             g['versions'].append(snapshot(old))
     book[g['id']]=g
+checks={code:test_split(code) for code in ('eng.2','ger.2')}
 games=[];refresh=[]
 for r in rows:
     delta=(parse(r['date'])-now).total_seconds()/60
@@ -413,7 +455,7 @@ for r in rows:
     old=book.get(r['id'])
     if old and (old['date']!=r['date'] or old['teams']!=r['teams'] or old['goals']):old=None
     phase=next((str(m) for m in [15,60,180] if delta<=m),now.strftime('%Y%m%d')+('pm' if now.hour>=15 else 'am' if now.hour>=9 else 'early'))
-    if old and old.get('version')==8 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
+    if old and old.get('version')==9 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
         games.append(old);continue
     r.update(model(history,r),phase=phase,near=delta<=2160)
     if old and 'first' in old:r['first']=old['first']
@@ -422,6 +464,7 @@ for r in rows:
     refresh.append(r)
 with cf.ThreadPoolExecutor(4) as pool:
     list(pool.map(news_feed,{g['code'] for g in refresh if g['near']}))
+with cf.ThreadPoolExecutor(8) as pool:
     list(pool.map(compute,refresh))
 for g in refresh:
     if parse(g['date'])<=dt.datetime.now(BJ):continue
@@ -432,6 +475,7 @@ print('B updates',len(refresh),'changed',sum(bool(g.get('changed')) for g in gam
 
 print('Matches',len(games),'predictions',sum('p' in r for r in games),'settled',len(done))
 names=dict(item.split('=') for item in 'Atalanta=亚特兰大;Genoa=热那亚;Juventus=尤文图斯;Monza=蒙扎;Hull City=赫尔城;Tottenham Hotspur=热刺;Espanyol=西班牙人;Celta Vigo=塞尔塔;Frosinone=弗罗西诺内;Lazio=拉齐奥;Bayern Munich=拜仁慕尼黑;Werder Bremen=云达不来梅;Lecce=莱切;Internazionale=国际米兰;West Bromwich Albion=西布朗;Sheffield United=谢菲尔德联;Brentford=布伦特福德;Newcastle United=纽卡斯尔联;Birmingham City=伯明翰;West Ham United=西汉姆联;Bristol City=布里斯托尔城;Cardiff City=卡迪夫城;Millwall=米尔沃尔;Charlton Athletic=查尔顿;Swansea City=斯旺西;Preston North End=普雷斯顿;Watford=沃特福德;Bolton Wanderers=博尔顿;Sevilla=塞维利亚;Racing Santander=桑坦德竞技;Sassuolo=萨索洛;Parma=帕尔马;Bayer Leverkusen=勒沃库森;Eintracht Frankfurt=法兰克福;FC Augsburg=奥格斯堡;SC Paderborn 07=帕德博恩;Mainz=美因茨;FC Cologne=科隆;SV Elversberg=埃尔弗斯贝格;Hamburg SV=汉堡;AFC Bournemouth=伯恩茅斯;Coventry City=考文垂;Leeds United=利兹联;Fulham=富勒姆;Manchester City=曼城;Burnley=伯恩利;Stoke City=斯托克城;Derby County=德比郡;Lincoln City=林肯城;Middlesbrough=米德尔斯堡;Portsmouth=朴茨茅斯;Norwich City=诺维奇;Wolverhampton Wanderers=狼队;Southampton=南安普顿;Blackburn Rovers=布莱克本;Wrexham=雷克瑟姆;Queens Park Rangers=女王公园巡游者;Valencia=瓦伦西亚;AC Milan=AC米兰;Como=科莫;Liverpool=利物浦;Osasuna=奥萨苏纳;Villarreal=比利亚雷亚尔;RB Leipzig=莱比锡;Borussia Dortmund=多特蒙德;AS Roma=罗马;Barcelona=巴塞罗那;Real Sociedad=皇家社会;Fiorentina=佛罗伦萨;Bologna=博洛尼亚;Rayo Vallecano=巴列卡诺;Málaga=马拉加;Brighton & Hove Albion=布莱顿;Ipswich Town=伊普斯维奇;Nottingham Forest=诺丁汉森林;Everton=埃弗顿;Sunderland=桑德兰;Crystal Palace=水晶宫;Torino=都灵;Cagliari=卡利亚里;Venezia=威尼斯;SC Freiburg=弗赖堡;VfB Stuttgart=斯图加特;Atlético Madrid=马德里竞技;Arsenal=阿森纳;Manchester United=曼联;1. FC Union Berlin=柏林联合;TSG Hoffenheim=霍芬海姆;Udinese=乌迪内斯;Alavés=阿拉维斯;Elche=埃尔切;Getafe=赫塔费;Levante=莱万特;Schalke 04=沙尔克04;Borussia Mönchengladbach=门兴;Napoli=那不勒斯;Deportivo=拉科鲁尼亚;Real Madrid=皇家马德里;Chelsea=切尔西;Paris Saint-Germain=巴黎圣日耳曼;Marseille=马赛;Lyon=里昂;AS Monaco=摩纳哥;Lille=里尔;Nice=尼斯;Rennes=雷恩;Lens=朗斯;Strasbourg=斯特拉斯堡'.split(';'))
+names.update(dict(pair.split('=') for pair in 'Schalke 04=沙尔克04;FC Schalke 04=沙尔克04;Hertha Berlin=柏林赫塔;Hertha BSC=柏林赫塔;Hannover 96=汉诺威96;Fortuna Düsseldorf=杜塞尔多夫;Karlsruher SC=卡尔斯鲁厄;SV Darmstadt 98=达姆施塔特;Darmstadt 98=达姆施塔特;1. FC Nürnberg=纽伦堡;Nürnberg=纽伦堡;SC Paderborn 07=帕德博恩;1. FC Kaiserslautern=凯泽斯劳滕;Kaiserslautern=凯泽斯劳滕;Holstein Kiel=荷尔斯泰因基尔;VfL Bochum=波鸿;Dynamo Dresden=德累斯顿;Eintracht Braunschweig=布伦瑞克;Arminia Bielefeld=比勒费尔德;SpVgg Greuther Fürth=菲尔特;Preußen Münster=明斯特;SV Elversberg=埃尔弗斯贝格;1. FC Magdeburg=马格德堡;1. FC Heidenheim 1846=海登海姆;FC St. Pauli=圣保利;Hansa Rostock=罗斯托克;VfL Osnabrück=奥斯纳布吕克;Energie Cottbus=科特布斯;Rot-Weiss Essen=埃森'.split(';')))
 from urllib.parse import urljoin,urlsplit
 def safe_article(url):
     try:
@@ -481,7 +525,9 @@ def news_html(g):
 
 for g in games:
     if dt.datetime.now(BJ)<parse(g['date']):g['cn']=articles_for(g)
-ledger.write_text(json.dumps(dict(games=book,history={k:v for k,v in cache.items() if k[-8:]>= (now-dt.timedelta(days=126)).strftime('%Y%m%d')}),ensure_ascii=False))
+import draws
+P("public").mkdir(exist_ok=True)
+snapshot_data=dict(games=book,history={k:v for k,v in cache.items() if k[-8:]>= (now-dt.timedelta(days=126)).strftime('%Y%m%d')})
 
 esc=lambda s:html.escape(names.get(str(s),str(s)))
 def stats(group):
@@ -628,14 +674,18 @@ def card(g):
         if g.get(k):s+='<p>'+label+'：'+'<br>'.join(map(esc,g[k]))+'</p>'
     if str(g['id']).isdigit():s+=f'<p><a href="https://www.espn.com/soccer/match/_/gameId/{g["id"]}">ESPN 比赛资料 ↗</a></p>'
     return s+'<small>计算于 '+fmt(parse(g['at']))+'</small></details></article>'
-out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛前 · 七日足球预测</title>
+out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛数观察 · 足球</title>
 <style>
 .halves{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.totals{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
 *{box-sizing:border-box}body{margin:auto;max-width:990px;background:#f2f5f4;color:#112d30;font:15px/1.6 system-ui;padding:18px}header{background:#103539;color:#fff;padding:22px;border-radius:18px}h1,h2{margin:6px 0}h2{font-size:18px}i,small{opacity:.75}header small{color:#a9ffe1}button,select{border:1px solid #d4dede;border-radius:10px;background:white;color:#174743;padding:10px;font:inherit;cursor:pointer}button{float:right}nav{display:flex;gap:6px;flex-wrap:wrap;margin:15px 0}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:13px;align-items:start}article{background:white;padding:17px;border-radius:16px;overflow-wrap:anywhere;border:1px solid #dce5e3}div{display:flex;justify-content:space-between;gap:4px;margin:9px 0}span{background:#f2f5f4;padding:8px 1px;text-align:center;flex:1;border-radius:8px;font-size:clamp(12px,3.6vw,15px)}.c1{color:white;background:#00775d}summary,a,em{color:#00775d;cursor:pointer}details{border-top:1px solid #eee;margin:12px 0;padding-top:9px}em{float:right}footer{margin:22px 0}
 header{padding:16px 20px}h1{font-size:23px}i{font:12px system-ui;color:#647977}details{margin:0;padding:9px 0}article{padding:15px 17px 6px}summary{font-size:14px;font-weight:600}em{font-style:normal;font-size:12px;background:#e0f6ec;padding:1px 8px;border-radius:6px}em:empty{display:none}.story,.search{display:block;text-decoration:none;padding:10px 0}.story{border-bottom:1px solid #edf2ef;color:#173d3b}.story small{display:block;color:#526e68}.search{font-size:13px}#count{font-size:13px;color:#56706d;margin:6px 0 10px}nav{margin:6px 0}select{flex:1;min-width:0;font-size:14px;padding:9px 4px}body>details{border:0}footer{font-size:13px}@media(max-width:500px){body{padding:10px}header{padding:13px}h2{font-size:17px}}
 .boldscore{color:#83440c;background:#fff4e3;padding:5px 10px;border-radius:8px;font-size:14px}.boldscore strong{color:inherit}
-@media(max-width:390px){header h1{font-size:18px}header button{padding:7px}header a{font-size:14px}}</style><header><button onclick="location.reload()">刷新</button><a style="float:right;color:white;padding:10px 12px" href="history.html">历史预测</a><h1>七日足球预测</h1><small>北京时间 · """
-out+=fmt(now)[5:]+' 更新</small></header>'
+@media(max-width:390px){header h1{font-size:18px}header button{padding:7px}header a{font-size:14px}}</style><header><button onclick="location.reload()">刷新</button><h1>赛数观察</h1><small>北京时间 · """
+out=out.replace('</style>',draws.CSS+'</style>')
+out+=fmt(now)[5:]+' 数据生成</small></header>'+draws.tabs('index')
+archive=draws.render(now,out.split('</style>')[0],saved)
+snapshot_data['draws']=archive
+ledger.write_text(json.dumps(snapshot_data,ensure_ascii=False,separators=(',',':')))
 bad=[leagues[c] for c,v in data.items() if v is None or c in missing]
 if bad:out+='<p>部分赛程读取失败：'+'、'.join(bad)+'</p>'
 out+='<details><summary>预测成绩与回测</summary><p>已调整 '+str(sum(bool(x.get('changed')) for x in games))+' 场　新闻参与 '+str(sum(bool(x.get('press')) for x in games))+' 场　伤停参与 '+str(sum(bool(x.get('injury')) for x in games))+' 场</p>'
@@ -661,7 +711,7 @@ out+='</details><nav><select id="mode" aria-label="视图"><option>全部赛程<
 for k,options in [('league',['全部联赛',*leagues.values()]),('day',['全部日期',*sorted(set(fmt(parse(g['date']))[:10] for g in games))])]:
     out+=f'<select id="{k}" aria-label="{options[0]}">'+''.join('<option>'+v+'</option>' for v in options)+'</select>'
 out+='</nav><p id="count"></p><main>'+''.join(map(card,games))+'</main><main hidden style="display:none">'+''.join(map(card,done))+'</main>'
-out+="""<footer><details><summary>数据来源与计算方法</summary>数据来自 ESPN 公开赛程，常规时间胜平负。已完赛的存档比分与赛程数据按场次去重，计入近期战绩。根据近125天内最近12场可用比赛加权估算攻防，泊松模型计算比分。五大联赛有三项赔率时，使用 Football-Data.co.uk 2020/21 至 2024/25 赛季数据拟合的进球模型，胜平负也会随之变化。大胆比分取前三之外概率最高且单队至少进3球的比分，概率低于2%时不显示，单独统计。不同赛事权重下调。精选为最高概率至少65%，并非实测命中率。展示 B 版。赛前36小时内核对 ESPN 和 Google 新闻聚合的 近72小时消息、首发、伤停及三项赔率。只采纳白名单媒体标题中明确指向本场的缺阵消息。仅上场首发的明确缺阵按位置计一次；首发变动、短休及极端天气按实验规则修正进球均值，每队合计上限 ±12%。可用时混合去水市场概率（五大联赛试用50%，其他赛事10%）。中文报道仅供阅读，未直接计权。未核实战意、传闻不计。<a href="https://open-meteo.com/">天气 Open-Meteo</a>。独立版从上线起单独统计。刷新仅加载最新发布版本。</details></footer>
+out+="""<footer><details><summary>数据来源与计算方法</summary>数据来自 ESPN 公开赛程，常规时间胜平负。已完赛的存档比分与赛程数据按场次去重，计入近期战绩。根据近125天内最近12场可用比赛加权估算攻防，泊松模型计算比分。五大联赛有三项赔率时，使用 Football-Data.co.uk 2020/21 至 2024/25 赛季数据拟合的进球模型，胜平负也会随之变化。大胆比分取前三之外概率最高且单队至少进3球的比分，概率低于2%时不显示，单独统计。不同赛事权重下调。精选为最高概率至少65%，并非实测命中率。展示 B 版。赛前36小时内核对 ESPN 和 Google 新闻聚合的 近72小时消息、首发、伤停及三项赔率。只采纳白名单媒体标题中明确指向本场的缺阵消息。仅上场首发的明确缺阵按位置计一次；首发变动、短休及极端天气按实验规则修正进球均值，每队合计上限 ±12%。可用时混合去水市场概率（五大联赛试用50%，其他赛事10%）。中文报道仅供阅读，未直接计权。未核实战意、传闻不计。<a href="https://open-meteo.com/">天气 Open-Meteo</a>。独立版从上线起单独统计。刷新仅加载最新发布版本。计划每小时第 08、23、38、53 分钟更新赛程，可能延迟。英冠、德乙在近 120 场中按赛前数据滚动检验主客场修正，至少 80 个有效样本、平均 Brier 降低超过 0.002 且命中数不降才使用。该筛选不代表未来收益。</details></footer>
 <script>
 const [mode,league,day]=document.querySelectorAll('select');
 function filter(){
@@ -702,7 +752,7 @@ def render_archive():
         for v in reversed(prior):
             s+='<p>'+line(v)+('<br>原定开球 '+fmt(parse(v['date'])) if v['date']!=g['date'] else '')+'</p>'
         return s+'</details></article>'
-    page=out.split('</style>')[0].replace('赛前 · 七日足球预测','历史预测')+"""
+    page=out.split('</style>')[0].replace('赛数观察 · 足球','赛数观察 · 历史预测')+"""
     input{min-width:0;flex:2;font:inherit;padding:9px;border:1px solid #d4dede;border-radius:10px}
     article p{font-size:13px;line-height:2}article[data-status="未中"] em{background:#fff0e9;color:#954523}
     header a{float:right;color:white;padding:6px}strong{color:#00775d}#more{float:none;margin:16px auto}
@@ -710,6 +760,8 @@ def render_archive():
     <nav><input type="search" placeholder="搜索球队" aria-label="搜索球队" id="q"><select id="status" aria-label="结算状态">
     <option>全部赛果</option><option>命中</option><option>未中</option></select></nav>
     <nav>"""
+    page=page.replace('</header>','</header>'+draws.tabs('history'))
+    page+='<select id="pick" aria-label="精选筛选"><option>全部预测</option><option>仅精选</option></select>'
     for key,items in [('lg',['全部联赛',*leagues.values()]),('dt',['开赛日期',*sorted({fmt(parse(g['date']))[:10] for g in entries},reverse=True)]),('pick',['全部场次','只看精选'])]:
         page+=f'<select id="{key}" aria-label="{items[0]}">'+''.join('<option>'+i+'</option>' for i in items)+'</select>'
     page+='</nav>'+total_stats(entries)+half_stats(entries)+'<p id="count" aria-live="polite"></p><main>'+''.join(map(row,entries))+'</main>'
