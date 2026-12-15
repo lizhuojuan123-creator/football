@@ -106,10 +106,14 @@ def dist(mu,market=None,weight=.10):
     z=sum(a*b for a,b in zip(mass,weights))
     probs=[a*b/z for a,b in zip(mass,weights)]
     ranked=sorted([(p*weights[k]/z,a,b) for p,a,b,k in grid],reverse=True)
+    totals=[0.0]*8
+    for prob,a,b in ranked:
+        totals[min(a+b,7)]+=prob
+    assert abs(sum(totals)-1)<1e-8
     top=ranked[:3]
     bold=next((r for r in ranked[3:] if max(r[1:])>=3 and r[0]>=.02),None)
     assert abs(sum(probs)-1)<1e-8 and min(probs)>0
-    return dict(bold=bold,mu=mu,p=probs,pick=probs.index(max(probs)),top=top,chosen=max(probs)>=.65)
+    return dict(totals=totals,bold=bold,mu=mu,p=probs,pick=probs.index(max(probs)),top=top,chosen=max(probs)>=.65)
 def rest(g,hist,changes,notes):
     prev=[]
     for i,team in enumerate(g['teams']):
@@ -295,7 +299,7 @@ def compute(g):
     calibrate(g,done)
     g['changed']=max(abs(a-b) for a,b in zip(g['a']['p'],g['p']))>1e-7
     g['at']=dt.datetime.now(BJ).isoformat()
-    g['version']=6
+    g['version']=7
 reports={};news_errors=set()
 def news_feed(code):
     try:reports[code]=get(code+'/news?limit=60').get('articles') or []
@@ -318,13 +322,13 @@ for g in done:
     if parse(g['date'])>=now-dt.timedelta(days=125):known.setdefault(g['id'],g)
 history=sorted(known.values(),key=lambda r:parse(r['date']))
 def snapshot(g):
-    return {k:g.get(k) for k in ('at','p','pick','top','chosen','date','teams','bold')}
+    return {k:g.get(k) for k in ('at','p','pick','top','chosen','date','teams','bold','totals')}
 def remember(g):
     old=book.get(g['id'])
     if old and old.get('goals') is not None:return
     if old and old['teams']==g['teams'] and parse(old['at'])<parse(old['date']):
         g['versions']=list(old.get('versions',[]))
-        if old['at']!=g['at'] and any(old.get(k)!=g.get(k) for k in ('date','pick','p','top','chosen','bold')):
+        if old['at']!=g['at'] and any(old.get(k)!=g.get(k) for k in ('date','pick','p','top','chosen','bold','totals')):
             g['versions'].append(snapshot(old))
     book[g['id']]=g
 games=[];refresh=[]
@@ -334,7 +338,7 @@ for r in rows:
     old=book.get(r['id'])
     if old and (old['date']!=r['date'] or old['teams']!=r['teams'] or old['goals']):old=None
     phase=next((str(m) for m in [15,60,180] if delta<=m),now.strftime('%Y%m%d')+('pm' if now.hour>=15 else 'am' if now.hour>=9 else 'early'))
-    if old and old.get('version')==6 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
+    if old and old.get('version')==7 and old['phase']==phase and old['near']==(delta<=2160) and (delta>2160 or (now-parse(old['at'])).total_seconds()<(900 if delta<=180 else 3600)):
         games.append(old);continue
     r.update(model(history,r),phase=phase,near=delta<=2160)
     if old and 'first' in old:r['first']=old['first']
@@ -438,6 +442,33 @@ def replay():
         for i,v,_ in changes:mu[i]*=1+v
         pairs.append(dict(goals=g['goals'],a=a,changed=bool(changes),**dist(mu)))
     return compare(pairs).split('<p><b>伤停')[0]
+def total_pick(g):
+    p=g['totals']
+    return p.index(max(p))
+
+def total_hit(g):
+    return total_pick(g)==min(7,sum(g['goals']))
+
+def total_line(g,brief=False):
+    p=g.get('totals')
+    actual=g.get('goals')
+    if not p:
+        return f"<p>实际总进球 {sum(actual)} 球 · 无赛前总进球预测</p>" if actual else ''
+    labels=['0','1','2','3','4','5','6','7+']
+    best=total_pick(g)
+    title=f'总进球预测 · {labels[best]} 球　{p[best]:.1%}'
+    if brief:return '<br>'+title
+    if actual:
+        title+=f"<br>实际 {sum(actual)} 球 · "+('命中' if total_hit(g) else '未中')
+    cells=''.join(f'<span class="c{int(i==best)}">{label} 球<br>{v:.1%}</span>' for i,(label,v) in enumerate(zip(labels,p)))
+    return f'<details><summary>{title}</summary><div class="totals">{cells}</div><small>双方合计 · 7+ 含 7 球及以上 · 至少 3 球 {sum(p[3:]):.1%}</small></details>'
+
+def total_stats(group):
+    valid=[g for g in group if g.get('totals')]
+    if not valid:return ''
+    hits=sum(map(total_hit,valid))
+    return f'<p>总进球首选命中 {hits}/{len(valid)} · {hits/len(valid):.1%}</p>'
+
 def bold_line(g):
     if not g.get('bold'):return ''
     p,a,b=g['bold']
@@ -455,7 +486,7 @@ def card(g):
         s+=f'<p>完场 {a}:{b} · '+('胜平负命中' if verdict(g)==g['pick'] else '胜平负未中')+' · '+('比分前三命中' if [a,b] in [list(x[1:]) for x in g['top']] else '比分前三未中')+'</p>'
     s+='<div>'+''.join(f'<span class="c{int(i==g["pick"])}">{label} {p:.1%}</span>' for i,(label,p) in enumerate(zip(['主胜','平局','客胜'],g['p'])))+'</div>'
     s+='<small>预测比分</small><div>'+''.join(f'<b>{a}:{b} <small>{p:.1%}</small></b>' for p,a,b in g['top'])+'</div>'
-    s+=bold_line(g)
+    s+=total_line(g)+bold_line(g)
     if g.get('a'):
         a=g['a']
         s+=news_html(g)
@@ -485,6 +516,7 @@ def card(g):
     return s+'<small>计算于 '+fmt(parse(g['at']))+'</small></details></article>'
 out="""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛前 · 七日足球预测</title>
 <style>
+.totals{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
 *{box-sizing:border-box}body{margin:auto;max-width:990px;background:#f2f5f4;color:#112d30;font:15px/1.6 system-ui;padding:18px}header{background:#103539;color:#fff;padding:22px;border-radius:18px}h1,h2{margin:6px 0}h2{font-size:18px}i,small{opacity:.75}header small{color:#a9ffe1}button,select{border:1px solid #d4dede;border-radius:10px;background:white;color:#174743;padding:10px;font:inherit;cursor:pointer}button{float:right}nav{display:flex;gap:6px;flex-wrap:wrap;margin:15px 0}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:13px;align-items:start}article{background:white;padding:17px;border-radius:16px;overflow-wrap:anywhere;border:1px solid #dce5e3}div{display:flex;justify-content:space-between;gap:4px;margin:9px 0}span{background:#f2f5f4;padding:8px 1px;text-align:center;flex:1;border-radius:8px;font-size:clamp(12px,3.6vw,15px)}.c1{color:white;background:#00775d}summary,a,em{color:#00775d;cursor:pointer}details{border-top:1px solid #eee;margin:12px 0;padding-top:9px}em{float:right}footer{margin:22px 0}
 header{padding:16px 20px}h1{font-size:23px}i{font:12px system-ui;color:#647977}details{margin:0;padding:9px 0}article{padding:15px 17px 6px}summary{font-size:14px;font-weight:600}em{font-style:normal;font-size:12px;background:#e0f6ec;padding:1px 8px;border-radius:6px}em:empty{display:none}.story,.search{display:block;text-decoration:none;padding:10px 0}.story{border-bottom:1px solid #edf2ef;color:#173d3b}.story small{display:block;color:#526e68}.search{font-size:13px}#count{font-size:13px;color:#56706d;margin:6px 0 10px}nav{margin:6px 0}select{flex:1;min-width:0;font-size:14px;padding:9px 4px}body>details{border:0}footer{font-size:13px}@media(max-width:500px){body{padding:10px}header{padding:13px}h2{font-size:17px}}
 .boldscore{color:#83440c;background:#fff4e3;padding:5px 10px;border-radius:8px;font-size:14px}.boldscore strong{color:inherit}
@@ -495,6 +527,7 @@ if bad:out+='<p>部分赛程读取失败：'+'、'.join(bad)+'</p>'
 out+='<details><summary>预测成绩与回测</summary><p>已调整 '+str(sum(bool(x.get('changed')) for x in games))+' 场　新闻参与 '+str(sum(bool(x.get('press')) for x in games))+' 场　伤停参与 '+str(sum(bool(x.get('injury')) for x in games))+' 场</p>'
 out+='<p>胜平负命中 '+stats(done)+'　近七日精选 '+stats([g for g in done if g['chosen'] and now-parse(g['date'])<=dt.timedelta(days=7)])+'</p>'
 if done:
+    out+=total_stats(done)
     exact=[next((i for i,x in enumerate(g['top']) if list(x[1:])==g['goals']),3) for g in done]
     out+=f'<p>首选比分命中 {exact.count(0)}/{len(done)}　前三比分命中 {sum(v<3 for v in exact)}/{len(done)}</p>'
     extras=[g for g in done if g.get('bold')]
@@ -536,7 +569,7 @@ def render_archive():
     entries=done
     def line(v):
         p=v['p']
-        return f"{fmt(parse(v['at']))} · {labels[v['pick']]}"+(' · 精选' if v['chosen'] else '')+'<br>'+ '　'.join(f'{k} {n:.1%}' for k,n in zip(labels,p))+'<br>比分　'+'　'.join(f'{a}:{b} {n:.1%}' for n,a,b in v['top'])
+        return f"{fmt(parse(v['at']))} · {labels[v['pick']]}"+(' · 精选' if v['chosen'] else '')+'<br>'+ '　'.join(f'{k} {n:.1%}' for k,n in zip(labels,p))+'<br>比分　'+'　'.join(f'{a}:{b} {n:.1%}' for n,a,b in v['top'])+total_line(v,True)
     def row(g):
         when=fmt(parse(g['date']))
         state='命中' if g['pick']==verdict(g) else '未中'
@@ -550,7 +583,7 @@ def render_archive():
         exact='首选比分命中' if g['goals']==scores[0] else '前三比分命中' if g['goals'] in scores else '比分未中'
         s+=f"<p><strong>实际 {labels[verdict(g)]} · {g['goals'][0]}:{g['goals'][1]}</strong>　{exact}</p>预测比分"
         s+='<div>'+''.join(f'<b>{a}:{b} <small>{n:.1%}</small></b>' for n,a,b in g['top'])+'</div>'
-        s+=bold_line(g)
+        s+=total_line(g)+bold_line(g)
         s+='<small>预测于 '+fmt(parse(g['at']))+'</small><details><summary>预测详情'+(f' · {len(prior)} 次变化' if prior else '')+'</summary><p>'+line(g)+'</p>'
         for v in reversed(prior):
             s+='<p>'+line(v)+('<br>原定开球 '+fmt(parse(v['date'])) if v['date']!=g['date'] else '')+'</p>'
@@ -565,7 +598,7 @@ def render_archive():
     <nav>"""
     for key,items in [('lg',['全部联赛',*leagues.values()]),('dt',['开赛日期',*sorted({fmt(parse(g['date']))[:10] for g in entries},reverse=True)]),('pick',['全部场次','只看精选'])]:
         page+=f'<select id="{key}" aria-label="{items[0]}">'+''.join('<option>'+i+'</option>' for i in items)+'</select>'
-    page+='</nav><p id="count" aria-live="polite"></p><main>'+''.join(map(row,entries))+'</main>'
+    page+='</nav>'+total_stats(entries)+'<p id="count" aria-live="polite"></p><main>'+''.join(map(row,entries))+'</main>'
     page+="""
     <button id="more" hidden>查看更多</button>
     <script>
