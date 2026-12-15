@@ -69,6 +69,51 @@ CSS="""
 @media(max-width:400px){body{padding:10px}.tabs a{font-size:13px}header{padding:14px}select{min-width:0;max-width:100%}}
 """
 
+def ssq_analysis(rows,now,balls):
+    day,issue,*_=rows[-1]
+    target=max(now.date(),dt.date.fromisoformat(day)+dt.timedelta(days=1))
+    if target==now.date() and now.hour>=20:target+=dt.timedelta(days=1)
+    while target.weekday() not in RULES['ssq'][-1]:target+=dt.timedelta(days=1)
+    prev=target-dt.timedelta(days=1)
+    while prev.weekday() not in RULES['ssq'][-1]:prev-=dt.timedelta(days=1)
+    delayed=day<prev.isoformat()
+    status='提前参考 · 上期开奖待同步，补齐后会重算' if delayed else '下期参考 · 按常规开奖日估算'
+    s=f"""<article style="border-top:4px solid #00775d">
+    <small id="notice">{status}</small><h2>双色球预测号码 · {target:%m月%d日}</h2>
+    {balls(*pick('ssq',rows))}
+    <small>红球 6 个 + 蓝球 1 个 · 数据截至 {day} 第 {issue} 期<br>
+    近 100 期各区按出现次数取高频号，同频取小号。仅作统计参考，非开奖结果。</small>
+    <script>
+    function checkTime() {{
+      if(Date.now()>=Date.parse("{target}T20:00:00+08:00"))
+        document.getElementById("notice").textContent="往期参考 · 等待网站更新，请核对日期";
+    }}
+    checkTime(); setInterval(checkTime,60000);
+    </script></article>"""
+    stats=[[0,0,0,0] for _ in range(3)]
+    review=''
+    for i in range(100,len(rows)):
+        d,num,red,blue=rows[i]
+        past=rows[i-100:i]
+        def cold(k,cap,n):
+            counts=Counter(v for r in past for v in r[k])
+            return sorted(sorted(range(1,cap+1),key=lambda x:(counts[x],x))[:n])
+        for j,(f,t) in enumerate([pick('ssq',past),pick('ssq',past[-30:]),(cold(2,33,6),cold(3,16,1))]):
+            x=len(set(f)&set(red));y=int(t==blue)
+            for k,z in enumerate((x,y,x>=3,x+y==7)):stats[j][k]+=z
+            if j==0 and i>=len(rows)-5:
+                review=f'<p>第 {num} 期 · 红球中 {x} 个 · 蓝球'+('命中' if y else '未中')+'</p><small>历史模拟</small>'+balls(f,t)+'<small>实际开奖</small>'+balls(red,blue)+review
+    n=len(rows)-100
+    print('SSQ rolling',day,target,delayed,pick('ssq',rows),n,stats)
+    panel=f'<article><h2>同场回测 · {n} 期</h2><small>每期每种方法只选一注，均从第 101 条开始，仅使用此前数据。</small>'
+    panel+='<table style="width:100%;text-align:center;font-size:13px;margin:12px 0"><tr><th>选法</th><th>红球均中</th><th>蓝球命中</th><th>红球≥3</th></tr>'
+    for label,(r,b,m,full) in zip(['100期热号','30期热号','100期冷号'],stats):
+        panel+=f'<tr><td>{label}</td><td>{r/n:.2f}个</td><td>{b/n:.2%}</td><td>{m/n:.2%}</td></tr>'
+    chance=sum(math.comb(6,i)*math.comb(27,6-i) for i in range(3,7))/math.comb(33,6)
+    panel+=f'<tr><td>随机理论值</td><td>{36/33:.2f}个</td><td>6.25%</td><td>{chance:.2%}</td></tr></table>'
+    panel+='<small>热号按频次从高到低，冷号相反。历史差异不代表下期优势。</small><details><summary>近 5 期模拟对照 · 100 期热号</summary>'+review+'</details></article>'
+    return s,panel
+
 def page(code,data,now,head):
     name,n,a,b,left,right,days=RULES[code]
     s=head.replace('赛数观察 · 足球','赛数观察 · '+name)+'</style><body class="draw"><header><h1>赛数观察</h1><small>'+name+' · 北京时间</small></header>'+tabs(code)
@@ -77,16 +122,20 @@ def page(code,data,now,head):
     def balls(f,t):
         return '<div class="balls">'+''.join(f'<b class="{cls}">{i:02}</b>' for v,cls in [(f,'red'),(t,'blue')] for i in v)+'</div>'
     day,issue,f,t=rows[-1]
+    if code=='ssq':
+        prediction,panel=ssq_analysis(rows,now,balls)
+        s+=prediction
     s+=f'<article><small>最近收录 · 第 {issue} 期　{day}</small>'+balls(f,t)+f'<small>{left} {n} 个 · {right} {7-n} 个</small></article>'
     cutoff=now.date() if now.hour>=20 else now.date()-dt.timedelta(days=1)
     while cutoff.weekday() not in days:cutoff-=dt.timedelta(days=1)
-    if day<cutoff.isoformat():
+    if code=='ssq':s+=panel
+    elif day<cutoff.isoformat():
         s+='<article>等待开奖数据更新，暂不展示新一期参考。</article>'
     else:
         s+='<article><h2>下期统计参考</h2>'+balls(*pick(code,rows))+'近 100 期各区出现次数最多的号码，同频取小号。历史频率不提高随机开奖的命中概率。</article>'
     count,hits,u,v=test(code,rows)
     print('Draw evaluation',code,day,issue,len(rows),count,hits,u,v,flush=True)
-    s+=f"""<article><h2>逐期回测</h2><strong>整注全中 {hits} / {count} 期 · {hits/count:.3%}</strong>
+    s+=f"""<article><h2>100 期热号 · 逐期回测</h2><strong>整注全中 {hits} / {count} 期 · {hits/count:.3%}</strong>
     <p>平均每期命中：{left} {u/count:.2f} 个 · {right} {v/count:.2f} 个</p>
     <small>从第 101 条记录起，每次只取之前 100 期，按相同规则选一注。两区全部一致才算全中，不是任意奖级中奖率。公平独立开奖下，单注全中概率为 1 / {math.comb(a,n)*math.comb(b,7-n):,}。</small></article>"""
     s+='<article><details><summary>近 30 期开奖</summary>'+''.join(f'<small>{d} · {i} 期</small>'+balls(x,y) for d,i,x,y in reversed(rows[-30:]))+'</details>'
